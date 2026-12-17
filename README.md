@@ -19,6 +19,11 @@
 
 ## Варианты установки
 
+Требования: python3, python3-tkinter, python3-paramiko.
+```bash
+sudo dnf install -y python3 python3-tkinter python3-paramiko rpm-build
+```
+
 ### 1. Собрать и установить RPM из репозитория (рекомендуется)
 
 ```bash
@@ -60,11 +65,6 @@ sudo rpm -Uvh ~/class-filter-1.2-1.noarch.rpm
 git clone https://github.com/W3rtok/class-filter.git
 cd class-filter
 python3 class_filter.py
-```
-
-Требования: python3, python3-tkinter, python3-paramiko.
-```bash
-sudo dnf install -y python3 python3-tkinter python3-paramiko
 ```
 
 ### 5. Скачать архивом (без git)
