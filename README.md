@@ -17,13 +17,51 @@
 - Требуется SSH-доступ к ПК учеников (логин/пароль или ключ).
 - Требуется `sudo` без пароля или пароль sudo, совпадающий с SSH-паролем.
 
-## Установка
+## Варианты установки
 
-### Вариант 1: собрать RPM из исходников
+### 1. Собрать и установить RPM из репозитория (рекомендуется)
 
 ```bash
 git clone https://github.com/W3rtok/class-filter.git
 cd class-filter
 chmod +x build-rpm.sh
 ./build-rpm.sh
-sudo dnf install ~/class-filter-1.1-1.noarch.rpm
+sudo dnf install ~/class-filter-1.2-1.noarch.rpm
+
+Если dnf ругается на неподписанный пакет:
+sudo dnf install --nogpgcheck ~/class-filter-1.2-1.noarch.rpm
+
+### 2. Установить готовый RPM без сборки
+
+sudo dnf install ~/class-filter-1.2-1.noarch.rpm
+
+или:
+
+sudo rpm -Uvh ~/class-filter-1.2-1.noarch.rpm
+
+### 3. Установка через графический менеджер пакетов МОС
+
+-Откройте файловый менеджер (Dolphin) и найдите скачанный .rpm.
+-Двойной клик — откроется штатный установщик пакетов.
+-Нажмите «Установить» и введите пароль администратора.
+-Либо откройте «Пакеты» (rpmdrake / «Установка и удаление программ») →
+«Файл → Установить из файла» и укажите путь к .rpm.
+
+### 4. Запуск без установки (из исходников)
+
+git clone https://github.com/W3rtok/class-filter.git
+cd class-filter
+python3 class_filter.py
+
+Требования: python3, python3-tkinter, python3-paramiko.
+sudo dnf install -y python3 python3-tkinter python3-paramiko
+
+### 5. Скачать архивом (без git)
+
+curl -L https://github.com/W3rtok/class-filter/archive/refs/heads/main.tar.gz | tar xz
+cd class-filter-main
+python3 class_filter.py
+
+## Подготовка ПК учеников
+
+Учительская машина управляет ученическими по SSH, поэтому лучше всего использовать в компьютерном классе, в котором настроена программа "Управление компьютерным классом". 
