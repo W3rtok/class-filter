@@ -27,17 +27,24 @@ cd class-filter
 chmod +x build-rpm.sh
 ./build-rpm.sh
 sudo dnf install ~/class-filter-1.2-1.noarch.rpm
+```
 
 Если dnf ругается на неподписанный пакет:
+```bash
 sudo dnf install --nogpgcheck ~/class-filter-1.2-1.noarch.rpm
+```
 
 ### 2. Установить готовый RPM без сборки
 
+```bash
 sudo dnf install ~/class-filter-1.2-1.noarch.rpm
+```
 
 или:
 
+```bash
 sudo rpm -Uvh ~/class-filter-1.2-1.noarch.rpm
+```
 
 ### 3. Установка через графический менеджер пакетов МОС
 
@@ -49,18 +56,24 @@ sudo rpm -Uvh ~/class-filter-1.2-1.noarch.rpm
 
 ### 4. Запуск без установки (из исходников)
 
+```bash
 git clone https://github.com/W3rtok/class-filter.git
 cd class-filter
 python3 class_filter.py
+```
 
 Требования: python3, python3-tkinter, python3-paramiko.
+```bash
 sudo dnf install -y python3 python3-tkinter python3-paramiko
+```
 
 ### 5. Скачать архивом (без git)
 
+```bash
 curl -L https://github.com/W3rtok/class-filter/archive/refs/heads/main.tar.gz | tar xz
 cd class-filter-main
 python3 class_filter.py
+```
 
 ## Подготовка ПК учеников
 
