@@ -1,0 +1,30 @@
+cat > .gitignore << 'EOF'
+# Конфиг с паролями — никогда не коммитить
+class_filter_config.json
+*.json
+!package.json
+
+# Сборка RPM
+rpmbuild/
+*.rpm
+*.src.rpm
+*.tar.gz
+BUILD/
+BUILDROOT/
+RPMS/
+SOURCES/
+SPECS/
+SRPMS/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+EOF
