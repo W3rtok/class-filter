@@ -4,7 +4,7 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$SCRIPT_DIR/class_filter.py"
 NAME="class-filter"
-VER="1.1"
+VER="1.2"
 TOP="$HOME/rpmbuild"
 
 if ! command -v rpmbuild >/dev/null 2>&1; then
@@ -79,7 +79,7 @@ done
 
 echo "Зависимости пакета: $REQS"
 
-# Конфиг rpmlint для локального пакета, чтобы стилевые проверки не обрывали сборку
+# Конфиг rpmlint для локального пакета
 cat << 'LINT' > "$TOP/SOURCES/$NAME.rpmlintrc"
 addFilter("non-standard-group")
 addFilter("no-manual-page-for-binary")
@@ -132,7 +132,7 @@ Type=Application
 Name=Контроль интернета
 Comment=Управление доступом в интернет в классе
 Exec=/usr/bin/class-filter
-Icon=class-filter
+Icon=/usr/share/icons/hicolor/256x256/apps/class-filter.png
 Terminal=false
 Categories=Education;Network;Utility;
 DESK
@@ -148,8 +148,15 @@ for dir in /home/*; do
   for desk in "\$dir/Рабочий стол" "\$dir/Desktop"; do
     if [ -d "\$desk" ] && [ ! -L "\$desk" ]; then
       cp -f /usr/share/applications/class-filter.desktop "\$desk/Контроль_интернета.desktop"
+      sed -i 's|^Icon=.*|Icon=/usr/share/icons/hicolor/256x256/apps/class-filter.png|' "\$desk/Контроль_интернета.desktop" 2>/dev/null || true
       chown --reference="\$dir" "\$desk/Контроль_интернета.desktop"
       chmod 755 "\$desk/Контроль_интернета.desktop"
+      if command -v kbuildsycoca5 >/dev/null 2>&1; then
+        runuser -u "\$user" -- kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
+      fi
+      if command -v kbuildsycoca6 >/dev/null 2>&1; then
+        runuser -u "\$user" -- kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+      fi
       break
     fi
   done
@@ -161,6 +168,14 @@ if [ "\$1" -eq 0 ]; then
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
   for dir in /home/*; do
     rm -f "\$dir/Desktop/Контроль_интернета.desktop" "\$dir/Рабочий стол/Контроль_интернета.desktop"
+    user=\$(basename "\$dir")
+    id "\$user" >/dev/null 2>&1 || continue
+    if command -v kbuildsycoca5 >/dev/null 2>&1; then
+      runuser -u "\$user" -- kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
+    fi
+    if command -v kbuildsycoca6 >/dev/null 2>&1; then
+      runuser -u "\$user" -- kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+    fi
   done
 fi
 
