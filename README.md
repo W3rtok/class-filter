@@ -19,7 +19,7 @@
 
 ## Варианты установки
 
-Требования: python3, python3-tkinter, python3-paramiko.
+Требования: python3, python3-tkinter, python3-paramiko, rpm-build.
 ```bash
 sudo dnf install -y python3 python3-tkinter python3-paramiko rpm-build
 ```
