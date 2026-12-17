@@ -1,4 +1,3 @@
-cat > README.md << 'EOF'
 # class-filter
 
 Управление доступом в интернет в компьютерном классе на МОС 12 (ROSA Linux).
@@ -23,7 +22,8 @@ cat > README.md << 'EOF'
 ### Вариант 1: собрать RPM из исходников
 
 ```bash
-git clone https://github.com/M3rtok/class-filter.git
+git clone https://github.com/W3rtok/class-filter.git
 cd class-filter
+chmod +x build-rpm.sh
 ./build-rpm.sh
-sudo dnf install ~/class-filter-*.rpm
+sudo dnf install ~/class-filter-1.1-1.noarch.rpm
