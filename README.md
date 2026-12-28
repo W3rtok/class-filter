@@ -1,80 +1,248 @@
 # class-filter
 
-Управление доступом в интернет в компьютерном классе на МОС 12 (ROSA Linux).
+Единое приложение для контроля интернета в компьютерном классе на базе **МОС 12 (ROSA Linux)**.
 
-## Что делает
+Версия **2.0.0** работает на **нативном OpenSSH** (без `paramiko`, `pynacl` и `pip`), поддерживает роли **«Учитель»** и **«Ученик»**, автоматически настраивает быстрый `sshd` (`UseDNS no`), скрытую учётную запись агента и автоподхват ПК по `<hostname>.local`.
 
-- Ведёт белый список сайтов (URL).
-- Применяет политики `URLBlocklist`/`URLAllowlist` к Chromium-подобным браузерам
-  (Chromium, Chromium-Gost, Yandex Browser, Google Chrome) на ПК учеников по SSH.
-- Может открыть указанный сайт на всех ПК класса одной кнопкой.
-- Режимы: «ограничен» (только белый список) и «свободный» (весь интернет).
+## Возможности
+
+- Белый список сайтов (URL), импорт TXT/XML, экспорт TXT.
+- Политики Chromium (`URLBlocklist`/`URLAllowlist`) и Firefox (`WebsiteFilter`) для браузеров: Chromium, Chromium-Gost, Yandex Browser, Google Chrome, Firefox.
+- Единый бинарник для ролей **«Компьютер учителя»** и **«Компьютер ученика»**.
+- Автонастройка `sshd` на ученике: `UseDNS no`, `GSSAPIAuthentication no`, `Match User classfilter`, отключение пароля после привязки ключа.
+- Автопоиск ПК в подсети и опрос по SSH.
+- Автоподхват динамического IP: `<hostname>.local` через `avahi-daemon`.
+- Профили кабинетов, таймер урока, проверка связи, журнал действий.
+- Поддержка кириллических доменов (`.рф`) через punycode.
 
 ## Ограничения
 
-- Фильтрация работает только на уровне браузера (политики Chromium).
-  Firefox, `curl`, `wget`, мессенджеры и т.п. не ограничиваются.
-- Требуется SSH-доступ к ПК учеников (логин/пароль или ключ).
-- Требуется `sudo` без пароля или пароль sudo, совпадающий с SSH-паролем.
+- Фильтрация работает на уровне браузера. `curl`, `wget`, мессенджеры, торренты и т.п. не ограничиваются.
+- Нужен SSH-доступ: ключ учителя или временный пароль привязки.
+- Политики применяются к новым вкладкам или после перезапуска браузера.
+- Целевая ОС — МОС 12 (ROSA Linux).
 
-## Варианты установки
+## Роли ПК
 
-Требования: python3, python3-tkinter, python3-paramiko, rpm-build.
-```bash
-sudo dnf install -y python3 python3-tkinter python3-paramiko rpm-build
-```
+### Компьютер учителя
 
-### 1. Собрать и установить RPM из репозитория (рекомендуется)
+- Хранит конфиг, белый список, профили и ключ `~/.config/class-filter/id_ed25519`.
+- Управляет ПК учеников по SSH.
+
+### Компьютер ученика
+
+- Создаёт скрытого пользователя `classfilter`.
+- Настраивает `sshd_config`: `UseDNS no`, `GSSAPIAuthentication no`, `Match User classfilter`.
+- Строгий `sudoers`: `classfilter ALL=(root) NOPASSWD: /usr/sbin/class-filter-apply`.
+- Устанавливает ключ учителя в `/var/lib/class-filter-student/.ssh/authorized_keys`.
+- Включает `avahi-daemon`, открывает `ssh` и `mdns` в брандмауэре.
+- Роль хранится в `/etc/class-filter/role.json`.
+
+Переключение роли на лету — кнопка **«Сменить роль»** в главном окне.
+
+## Установка
+
+### Вариант 1. Собрать и установить RPM (рекомендуется)
 
 ```bash
 git clone https://github.com/W3rtok/class-filter.git
 cd class-filter
-chmod +x build-rpm.sh
-./build-rpm.sh
-sudo dnf install ~/class-filter-1.2-1.noarch.rpm
+chmod +x build_rpm_v2.0.0.sh
+./build_rpm_v2.0.0.sh --no-key --install
 ```
 
-Если dnf ругается на неподписанный пакет:
+Флаги:
+
+- `--no-key` — универсальный пакет без вшитого ключа учителя.
+- `--install` — сразу установить собранный RPM.
+- `<путь_к_teacher_key.pub>` — вшить конкретный ключ.
+
+Если `dnf` ругается на неподписанный пакет:
+
 ```bash
-sudo dnf install --nogpgcheck ~/class-filter-1.2-1.noarch.rpm
+sudo dnf install --nogpgcheck ~/class-filter-2.0.0-1.noarch.rpm
 ```
 
-### 2. Установить готовый RPM без сборки
+### Вариант 2. Установить готовый RPM без сборки
 
 ```bash
-sudo dnf install ~/class-filter-1.2-1.noarch.rpm
+sudo dnf install ~/class-filter-2.0.0-1.noarch.rpm
 ```
 
 или:
 
 ```bash
-sudo rpm -Uvh ~/class-filter-1.2-1.noarch.rpm
+sudo rpm -Uvh ~/class-filter-2.0.0-1.noarch.rpm
 ```
 
-### 3. Установка через графический менеджер пакетов МОС
+### Вариант 3. Установка через графический менеджер пакетов МОС
 
--Откройте файловый менеджер (Dolphin) и найдите скачанный .rpm.
--Двойной клик — откроется штатный установщик пакетов.
--Нажмите «Установить» и введите пароль администратора.
--Либо откройте «Пакеты» (rpmdrake / «Установка и удаление программ») →
-«Файл → Установить из файла» и укажите путь к .rpm.
+1. Откройте Dolphin и найдите `.rpm`.
+2. Двойной клик — откроется установщик.
+3. Нажмите «Установить».
 
-### 4. Запуск без установки (из исходников)
+Либо «Пакеты» (rpmdrake) → «Файл → Установить из файла».
+
+### Вариант 4. Запуск без установки
 
 ```bash
 git clone https://github.com/W3rtok/class-filter.git
 cd class-filter
-python3 class_filter.py
+python3 class_filter_v2.0.0.py
 ```
 
-### 5. Скачать архивом (без git)
+Требования:
+
+```bash
+sudo dnf install -y python3 tkinter3 openssh-clients openssh-server sudo
+```
+
+### Вариант 5. Скачать архивом (без git)
 
 ```bash
 curl -L https://github.com/W3rtok/class-filter/archive/refs/heads/main.tar.gz | tar xz
 cd class-filter-main
-python3 class_filter.py
+python3 class_filter_v2.0.0.py
 ```
 
-## Подготовка ПК учеников
+### Вариант 6. Клонировать конкретную версию (тег)
 
-Учительская машина управляет ученическими по SSH, поэтому лучше всего использовать в компьютерном классе, в котором настроена программа "Управление компьютерным классом". 
+```bash
+git clone --branch v2.0.0 https://github.com/W3rtok/class-filter.git
+cd class-filter
+```
+
+## Подготовка класса
+
+### 1. ПК учителя
+
+1. Установите пакет.
+2. Запустите «Контроль интернета».
+3. Введите пароль администратора.
+4. Выберите роль «Компьютер учителя».
+5. «Настройки ПК и SSH» → «Ключ SSH...» → «Создать / пересоздать ключ».
+6. При необходимости сохраните `teacher_key.pub` на флешку.
+7. «Найти ПК в классе...» → выберите подсеть → «Найти ПК» → добавьте ПК.
+8. «Проверить связь» → все ПК должны быть в статусе ОНЛАЙН.
+
+### 2. ПК учеников
+
+**Способ A (флешка):**
+
+1. Установите пакет.
+2. Запустите «Контроль интернета».
+3. Выберите роль «Компьютер ученика».
+4. «Загрузить ключ учителя (.pub)...» → укажите файл.
+
+**Способ B (без флешки):**
+
+1. Роль «Компьютер ученика».
+2. «Пароль привязки SSH...» → задайте временный пароль.
+3. На ПК учителя: «Ключ SSH...» → «Развернуть ключ на ПК этого кабинета».
+4. На ученике: «Пароль привязки SSH...» → «Отключить вход по паролю».
+
+### 3. Проверка на ученике
+
+```bash
+systemctl is-active sshd || systemctl is-active ssh
+sudo sshd -T | grep -E 'usedns|gssapiauthentication'
+id classfilter
+cat /etc/sudoers.d/class-filter-student
+sudo cat /var/lib/class-filter-student/.ssh/authorized_keys
+```
+
+### 4. Проверка с ПК учителя
+
+```bash
+ssh -o BatchMode=yes classfilter@<ip-ученика> \
+  sudo -n /usr/sbin/class-filter-apply --status
+```
+
+Ожидаемый вывод:
+
+```json
+{"agent": "class-filter-student", "version": "2.0.0", "hostname": "mos-xxxx", "active_user": "student"}
+```
+
+## Настройка программы
+
+1. Запустите «Контроль интернета».
+2. Введите пароль администратора.
+3. Выберите роль «Компьютер учителя».
+4. Вставьте ссылку и нажмите «Добавить в белый список».
+5. Переключайте режим кнопками «Включить белый список» / «Открыть весь интернет».
+6. «Открыть сайт на всех ПК» — браузер откроется в сессии ученика.
+7. «Журнал» — последние 300 записей лога.
+8. «Проверить связь» — диагностика всех ПК активного профиля.
+
+Конфиг: `~/.config/class_filter_config.json` (права `0600`, резервная копия `.bak`).
+Журнал: `~/.local/share/class-filter/class-filter.log`.
+
+## Сборка RPM
+
+```bash
+./build_rpm_v2.0.0.sh [--no-key] [--install] [путь_к_teacher_key.pub]
+```
+
+Скрипт:
+
+- проверяет/доустанавливает `rpm-build`, `tkinter`, `openssh-clients`, `python3-pillow`;
+- ищет `class_filter_v2.0.0.py` или `class_filter.py` рядом с собой;
+- сверяет `APP_VERSION` с версией скрипта (`2.0.0`);
+- создаёт врапперы `/usr/bin/class-filter` и `/usr/sbin/class-filter-apply`;
+- обновляет кэш иконок/меню KDE (`kbuildsycoca5`/`6`), кладёт ярлык на рабочий стол;
+- при удалении убирает блоки `class-filter-*` из `sshd_config`, `sudoers`, `authorized_keys`, `role.json`.
+
+Имя файла: `class-filter-2.0.0-1.noarch.rpm`.
+
+## Структура репозитория
+
+```
+.
+├── class_filter_v2.0.0.py
+├── build_rpm_v2.0.0.sh
+├── icon.png
+├── README.md
+└── LICENSE
+```
+
+## Частые проблемы
+
+**`ModuleNotFoundError: No module named 'tkinter'`**  
+```bash
+sudo dnf install -y tkinter3
+```
+
+**`bash: ./build_rpm_v2.0.0.sh: Отказано в доступе`**  
+```bash
+chmod +x build_rpm_v2.0.0.sh
+```
+
+**`bad interpreter: /bin/bash^M`**  
+```bash
+sed -i 's/\r$//' build_rpm_v2.0.0.sh
+```
+
+**ПК ученика не находится при сканировании**  
+Проверьте роль «Ученик», `systemctl status sshd`, `sudo sshd -T | grep -E 'usedns|gssapi'`, правильность подсети.
+
+**`Permission denied (publickey)`**  
+Не установлен ключ учителя — «Загрузить ключ учителя (.pub)...» или «Развернуть ключ...».
+
+**На ученике не запускается браузер**  
+Ученик должен быть в активной графической сессии; браузер установлен; см. «Журнал».
+
+**Иконка на рабочем столе не та**  
+```bash
+kbuildsycoca5 --noincremental   # или kbuildsycoca6
+```
+
+**После удаления пакета остаётся пользователь `classfilter`**  
+Это ожидаемо; удалить вручную:
+```bash
+sudo userdel -r classfilter
+```
+
+## Лицензия
+
+MIT — см. файл [LICENSE](LICENSE).
