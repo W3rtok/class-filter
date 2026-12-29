@@ -47,8 +47,8 @@
 ```bash
 git clone https://github.com/W3rtok/class-filter.git
 cd class-filter
-chmod +x build_rpm_v2.0.0.sh
-./build_rpm_v2.0.0.sh --no-key --install
+chmod +x build-rpm.sh
+./build-rpm.sh --no-key --install
 ```
 
 Флаги:
@@ -88,7 +88,7 @@ sudo rpm -Uvh ~/class-filter-2.0.0-1.noarch.rpm
 ```bash
 git clone https://github.com/W3rtok/class-filter.git
 cd class-filter
-python3 class_filter_v2.0.0.py
+python3 class_filter.py
 ```
 
 Требования:
@@ -102,7 +102,7 @@ sudo dnf install -y python3 tkinter3 openssh-clients openssh-server sudo
 ```bash
 curl -L https://github.com/W3rtok/class-filter/archive/refs/heads/main.tar.gz | tar xz
 cd class-filter-main
-python3 class_filter_v2.0.0.py
+python3 class_filter.py
 ```
 
 ### Вариант 6. Клонировать конкретную версию (тег)
@@ -181,13 +181,13 @@ ssh -o BatchMode=yes classfilter@<ip-ученика> \
 ## Сборка RPM
 
 ```bash
-./build_rpm_v2.0.0.sh [--no-key] [--install] [путь_к_teacher_key.pub]
+./build-rpm.sh [--no-key] [--install] [путь_к_teacher_key.pub]
 ```
 
 Скрипт:
 
 - проверяет/доустанавливает `rpm-build`, `tkinter`, `openssh-clients`, `python3-pillow`;
-- ищет `class_filter_v2.0.0.py` или `class_filter.py` рядом с собой;
+- ищет `class_filter.py` рядом с собой;
 - сверяет `APP_VERSION` с версией скрипта (`2.0.0`);
 - создаёт врапперы `/usr/bin/class-filter` и `/usr/sbin/class-filter-apply`;
 - обновляет кэш иконок/меню KDE (`kbuildsycoca5`/`6`), кладёт ярлык на рабочий стол;
@@ -199,8 +199,8 @@ ssh -o BatchMode=yes classfilter@<ip-ученика> \
 
 ```
 .
-├── class_filter_v2.0.0.py
-├── build_rpm_v2.0.0.sh
+├── class_filter.py
+├── build-rpm.sh
 ├── icon.png
 ├── README.md
 └── LICENSE
@@ -213,14 +213,14 @@ ssh -o BatchMode=yes classfilter@<ip-ученика> \
 sudo dnf install -y tkinter3
 ```
 
-**`bash: ./build_rpm_v2.0.0.sh: Отказано в доступе`**  
+**`bash: ./build-rpm.sh: Отказано в доступе`**  
 ```bash
-chmod +x build_rpm_v2.0.0.sh
+chmod +x build-rpm.sh
 ```
 
 **`bad interpreter: /bin/bash^M`**  
 ```bash
-sed -i 's/\r$//' build_rpm_v2.0.0.sh
+sed -i 's/\r$//' build-rpm.sh
 ```
 
 **ПК ученика не находится при сканировании**  
