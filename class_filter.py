@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Контроль интернета в классе v2.0.0 (единое приложение: Учитель + Ученик).
+"""Контроль интернета в классе v2.0.1 (единое приложение: Учитель + Ученик).
 
-Архитектура v2.0.0:
+Архитектура v2.0.1:
   - 100% нативный OpenSSH (/usr/bin/ssh) — ноль зависимостей от paramiko / pynacl / pip.
   - Автоматическое отключение UseDNS и GSSAPI на ПК учеников (подключение за < 0.5 сек).
   - Умная работа с динамическими IP (DHCP): автоподхват <hostname>.local при смене IP.
@@ -47,12 +47,34 @@ from logging.handlers import RotatingFileHandler
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 UPDATE_CHECK_URL = "https://api.github.com/repos/W3rtok/class-filter/releases/latest"
 
 AGENT_USER = "classfilter"
 AGENT_HOME = "/var/lib/class-filter-student"
 AGENT_BINARY = "/usr/sbin/class-filter-apply"
+SSH_WRAPPER_BINARY = "/usr/sbin/class-filter-ssh-wrap"
+RESTRICTED_KEY_OPTS = (
+    f'command="{SSH_WRAPPER_BINARY}",no-pty,no-agent-forwarding,'
+    "no-port-forwarding,no-X11-forwarding,no-user-rc"
+)
+# Точная команда развёртывания ключа: используется и клиентом, и белым списком в обёртке
+SSH_DEPLOY_KEY_CMD = (
+    'bash -c \'set -e; '
+    'CF_KEY=$(echo "$1" | base64 -d); '
+    'printf "%s\\n" "$CF_KEY" | ssh-keygen -l -f - >/dev/null 2>&1; '
+    'read -r CF_TYPE CF_BLOB _ <<< "$CF_KEY"; '
+    'case "$CF_TYPE" in ssh-*|ecdsa-sha2-*|sk-*) ;; *) echo "Некорректный тип ключа" >&2; exit 1 ;; esac; '
+    'CF_MAT="$CF_TYPE $CF_BLOB"; '
+    'CF_OPTS=""; '
+    '[ -x /usr/sbin/class-filter-ssh-wrap ] && CF_OPTS="command=\\"'
+    + SSH_WRAPPER_BINARY
+    + '\\",no-pty,no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-user-rc "; '
+    'mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"; '
+    'touch "$HOME/.ssh/authorized_keys"; chmod 600 "$HOME/.ssh/authorized_keys"; '
+    'grep -qF "$CF_MAT" "$HOME/.ssh/authorized_keys" || '
+    'printf "%s%s\\n" "$CF_OPTS" "$CF_KEY" >> "$HOME/.ssh/authorized_keys"\' _ '
+)
 AGENT_SUDOERS = "/etc/sudoers.d/class-filter-student"
 ROLE_FILE = "/etc/class-filter/role.json"
 DEFAULT_BUNDLED_KEY = "/usr/share/class-filter/default_teacher_key.pub"
@@ -639,9 +661,53 @@ def run_agent_cli(args: List[str]) -> int:
     return 0
 
 
-# Быстрый выход в CLI-режим агента до импорта tkinter
+def build_ssh_wrapper_script() -> str:
+    """Ограниченный диспетчер команд для ключа учителя в authorized_keys.
+
+    Разрешает только: опрос статуса, применение политик и установку ключа учителя.
+    Любой интерактивный shell, sudo и произвольные команды отклоняются.
+    """
+    probe = f"if [ -x {AGENT_BINARY} ]; then {AGENT_BINARY} --status; else hostname; fi"
+    apply_cmd = f"sudo -n {AGENT_BINARY} --apply"
+    return f"""#!/bin/bash
+# Установлен class-filter: единственная команда, разрешённая ключу учителя.
+set -e
+CMD="${{SSH_ORIGINAL_COMMAND:-}}"
+EXPECTED_PROBE={shlex.quote(probe)}
+EXPECTED_APPLY={shlex.quote(apply_cmd)}
+EXPECTED_DEPLOY={shlex.quote(SSH_DEPLOY_KEY_CMD)}
+
+case "$CMD" in
+  "$EXPECTED_PROBE"|"{AGENT_BINARY} --status"|"hostname")
+    exec sh -c "$CMD"
+    ;;
+  "$EXPECTED_APPLY"|"{AGENT_BINARY} --apply")
+    exec sudo -n {AGENT_BINARY} --apply
+    ;;
+  "$EXPECTED_DEPLOY"*)
+    ARG="${{CMD:${{#EXPECTED_DEPLOY}}}}"
+    case "$ARG" in
+      ''|*[!A-Za-z0-9+/=]*)
+        echo "Отклонено: некорректный аргумент ключа" >&2
+        exit 1
+        ;;
+    esac
+    exec sh -c "$CMD"
+    ;;
+  *)
+    echo "Отклонено: команда не разрешена политикой class-filter" >&2
+    exit 1
+    ;;
+esac
+"""
+
+
+# Быстрый выход в CLI-режим агента и генератор обёртки SSH до импорта tkinter
 if __name__ == "__main__" and "--agent" in sys.argv[1:]:
     sys.exit(run_agent_cli(sys.argv[1:]))
+if __name__ == "__main__" and "--print-ssh-wrapper" in sys.argv[1:]:
+    sys.stdout.write(build_ssh_wrapper_script())
+    sys.exit(0)
 
 
 # =============================================================================
@@ -1300,6 +1366,7 @@ def build_local_student_setup_script(
     keys_b64 = base64.b64encode(
         ("\n".join(pub_keys) + ("\n" if pub_keys else "")).encode("utf-8")
     ).decode("ascii")
+    wrapper_b64 = base64.b64encode(build_ssh_wrapper_script().encode("utf-8")).decode("ascii")
     pw_mode = "keep"
     pw_b64 = ""
     if pairing_password:
@@ -1359,39 +1426,64 @@ else
   fi
 fi
 
-# 3. Обновляем публичные ключи учителя в authorized_keys
+# 3. Устанавливаем ограниченную обёртку SSH и публичные ключи учителя
 HOME_DIR="/var/lib/class-filter-student"
 mkdir -p "$HOME_DIR/.ssh"
 AUTH_FILE="$HOME_DIR/.ssh/authorized_keys"
-if [ "{1 if replace_keys else 0}" = "1" ]; then
-  : > "$AUTH_FILE"
-else
-  touch "$AUTH_FILE"
+AUTH_NEW=$(mktemp /etc/ssh/.cf_authorized_keys.XXXXXX)
+chmod 600 "$AUTH_NEW"
+
+cf_key_mat() {{ awk '{{for(i=1;i<=NF;i++) if($i ~ /^(ssh-(rsa|ed25519|dss)|ecdsa-sha2-|sk-)/){{print $i" "$(i+1); exit}}}}'; }}
+
+if [ "{1 if replace_keys else 0}" != "1" ] && [ -f "$AUTH_FILE" ]; then
+  awk -v opts={shlex.quote(RESTRICTED_KEY_OPTS)} '
+    /^#/ || NF==0 {{ print; next }}
+    {{
+      m=""
+      for(i=1;i<=NF;i++) if($i ~ /^(ssh-(rsa|ed25519|dss)|ecdsa-sha2-|sk-)/) {{ m=$i" "$(i+1); break }}
+      if (m=="") {{ print; next }}
+      if ($0 ~ /^command=".*class-filter-ssh-wrap"/) print
+      else print opts " " m
+    }}
+  ' "$AUTH_FILE" >> "$AUTH_NEW"
 fi
 
 NEW_KEYS=$(echo {shlex.quote(keys_b64)} | base64 -d)
 if [ -n "$NEW_KEYS" ]; then
   printf '%s\\n' "$NEW_KEYS" | while IFS= read -r k || [ -n "$k" ]; do
     [ -n "$k" ] || continue
-    grep -qxF "$k" "$AUTH_FILE" 2>/dev/null || printf '%s\\n' "$k" >> "$AUTH_FILE"
+    km=$(printf '%s\\n' "$k" | cf_key_mat)
+    [ -n "$km" ] || continue
+    grep -qxF {shlex.quote(RESTRICTED_KEY_OPTS + " $km")} "$AUTH_NEW" 2>/dev/null || \\
+      printf '%s %s\\n' {shlex.quote(RESTRICTED_KEY_OPTS)} "$km" >> "$AUTH_NEW"
   done
 fi
+mv -f "$AUTH_NEW" "$AUTH_FILE"
+
+echo {shlex.quote(wrapper_b64)} | base64 -d > {SSH_WRAPPER_BINARY}
+chown root:root {SSH_WRAPPER_BINARY}
+chmod 755 {SSH_WRAPPER_BINARY}
 
 chown -R classfilter:classfilter "$HOME_DIR"
 chmod 700 "$HOME_DIR" "$HOME_DIR/.ssh"
 chmod 600 "$AUTH_FILE"
 command -v restorecon >/dev/null 2>&1 && restorecon -RF "$HOME_DIR" >/dev/null 2>&1 || true
 
-# 4. Строгий sudoers только для агента политик
+# 4. Строгий sudoers только для конкретной команды агента политик
 mkdir -p /etc/sudoers.d
-cat << 'SUD' > /etc/sudoers.d/class-filter-student.tmp
+SUDOERS_TMP=$(mktemp /etc/sudoers.d/.class-filter-student.XXXXXX)
+cat << 'SUD' > "$SUDOERS_TMP"
 Defaults:classfilter !requiretty
-classfilter ALL=(root) NOPASSWD: /usr/sbin/class-filter-apply
+classfilter ALL=(root) NOPASSWD: {AGENT_BINARY} --apply
 SUD
-chown root:root /etc/sudoers.d/class-filter-student.tmp
-chmod 440 /etc/sudoers.d/class-filter-student.tmp
-command -v visudo >/dev/null 2>&1 && visudo -cf /etc/sudoers.d/class-filter-student.tmp >/dev/null
-mv -f /etc/sudoers.d/class-filter-student.tmp /etc/sudoers.d/class-filter-student
+chown root:root "$SUDOERS_TMP"
+chmod 440 "$SUDOERS_TMP"
+if ! command -v visudo >/dev/null 2>&1 || ! visudo -cf "$SUDOERS_TMP" >/dev/null 2>&1; then
+  rm -f "$SUDOERS_TMP"
+  echo "Ошибка проверки sudoers (visudo)" >&2
+  exit 1
+fi
+mv -f "$SUDOERS_TMP" {AGENT_SUDOERS}
 
 # 5. Гарантируем установку OpenSSH-сервера
 SSHD_CONF="/etc/ssh/sshd_config"
@@ -1427,15 +1519,16 @@ awk '
   !skip {{ print }}
 ' "$SSHD_CONF" > "$CLEAN_SSHD"
 
-CAND_FULL=$(mktemp)
-cat << 'GLOB' > "$CAND_FULL"
+SSHD_NEW=$(mktemp /etc/ssh/.class-filter.sshd.XXXXXX)
+chmod 644 "$SSHD_NEW"
+cat << 'GLOB' > "$SSHD_NEW"
 # BEGIN class-filter-global
 UseDNS no
 GSSAPIAuthentication no
 # END class-filter-global
 GLOB
-cat "$CLEAN_SSHD" >> "$CAND_FULL"
-cat << MATCH_BLK >> "$CAND_FULL"
+cat "$CLEAN_SSHD" >> "$SSHD_NEW"
+cat << MATCH_BLK >> "$SSHD_NEW"
 
 # BEGIN class-filter-student
 Match User classfilter
@@ -1447,14 +1540,15 @@ Match User classfilter
 # END class-filter-student
 MATCH_BLK
 
-CAND_MIN=$(mktemp)
-cat << 'GLOB2' > "$CAND_MIN"
+write_min_sshd() {{
+  cat << 'GLOB2' > "$SSHD_NEW"
 # BEGIN class-filter-global
 UseDNS no
+GSSAPIAuthentication no
 # END class-filter-global
 GLOB2
-cat "$CLEAN_SSHD" >> "$CAND_MIN"
-cat << MATCH_BLK2 >> "$CAND_MIN"
+  cat "$CLEAN_SSHD" >> "$SSHD_NEW"
+  cat << MATCH_BLK2 >> "$SSHD_NEW"
 
 # BEGIN class-filter-student
 Match User classfilter
@@ -1465,21 +1559,23 @@ Match User classfilter
     X11Forwarding no
 # END class-filter-student
 MATCH_BLK2
+}}
 
 if command -v sshd >/dev/null 2>&1; then
-  if sshd -t -f "$CAND_FULL" >/dev/null 2>&1; then
-    cat "$CAND_FULL" > "$SSHD_CONF"
-  elif sshd -t -f "$CAND_MIN" >/dev/null 2>&1; then
-    cat "$CAND_MIN" > "$SSHD_CONF"
-  else
-    rm -f "$CLEAN_SSHD" "$CAND_FULL" "$CAND_MIN"
-    echo "Ошибка проверки конфигурации sshd -t" >&2
-    exit 1
+  if ! sshd -t -f "$SSHD_NEW" >/dev/null 2>&1; then
+    write_min_sshd
+    if ! sshd -t -f "$SSHD_NEW" >/dev/null 2>&1; then
+      rm -f "$CLEAN_SSHD" "$SSHD_NEW"
+      echo "Ошибка проверки конфигурации sshd -t" >&2
+      exit 1
+    fi
   fi
 else
-  cat "$CAND_MIN" > "$SSHD_CONF"
+  write_min_sshd
 fi
-rm -f "$CLEAN_SSHD" "$CAND_FULL" "$CAND_MIN"
+# Атомарная замена в том же каталоге (/etc/ssh), чтобы не повредить sshd_config при сбое
+mv -f "$SSHD_NEW" "$SSHD_CONF"
+rm -f "$CLEAN_SSHD"
 
 # 7. Хост-ключи, перезапуск sshd, запуск avahi-daemon (для .local) и брандмауэр
 if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
@@ -1541,7 +1637,8 @@ fi
 rm -f /etc/ssh/sshd_config.d/89-class-filter-fast.conf /etc/ssh/sshd_config.d/90-class-filter.conf 2>/dev/null || true
 SSHD_CONF="/etc/ssh/sshd_config"
 if [ -f "$SSHD_CONF" ] && grep -Eq '^# BEGIN class-filter-(student|global)$' "$SSHD_CONF"; then
-  TMP_SSHD=$(mktemp)
+  TMP_SSHD=$(mktemp /etc/ssh/.class-filter.sshd.XXXXXX)
+  chmod 644 "$TMP_SSHD"
   awk '
     /^# BEGIN class-filter-global$/ { skip=1; next }
     /^# END class-filter-global$/ { skip=0; next }
@@ -1550,9 +1647,10 @@ if [ -f "$SSHD_CONF" ] && grep -Eq '^# BEGIN class-filter-(student|global)$' "$S
     !skip { print }
   ' "$SSHD_CONF" > "$TMP_SSHD"
   if ! command -v sshd >/dev/null 2>&1 || sshd -t -f "$TMP_SSHD" >/dev/null 2>&1; then
-    cat "$TMP_SSHD" > "$SSHD_CONF"
+    mv -f "$TMP_SSHD" "$SSHD_CONF"
+  else
+    rm -f "$TMP_SSHD"
   fi
-  rm -f "$TMP_SSHD"
 fi
 if command -v systemctl >/dev/null 2>&1; then
   systemctl reload sshd >/dev/null 2>&1 || systemctl reload ssh >/dev/null 2>&1 || true
@@ -2585,18 +2683,11 @@ def deploy_key_to_host(
 ) -> Tuple[str, bool, str]:
     ip = comp["ip"]
     label = f"{comp['name']} ({ip})" if comp.get("name") else ip
-    key_b64 = base64.b64encode(pub_key.strip().encode("utf-8")).decode("ascii")
-    cmd = (
-        "bash -c '"
-        "set -e; "
-        "KEY=$(echo \"$1\" | base64 -d); "
-        "mkdir -p \"$HOME/.ssh\"; "
-        "chmod 700 \"$HOME/.ssh\"; "
-        "touch \"$HOME/.ssh/authorized_keys\"; "
-        "chmod 600 \"$HOME/.ssh/authorized_keys\"; "
-        "grep -qxF \"$KEY\" \"$HOME/.ssh/authorized_keys\" || printf \"%s\\n\" \"$KEY\" >> \"$HOME/.ssh/authorized_keys\""
-        f"' _ {shlex.quote(key_b64)}"
-    )
+    keys = extract_valid_ssh_keys(pub_key)
+    if not keys:
+        return label, False, "Некорректный публичный ключ учителя"
+    key_b64 = base64.b64encode(keys[0].strip().encode("utf-8")).decode("ascii")
+    cmd = SSH_DEPLOY_KEY_CMD + shlex.quote(key_b64)
     rc, _, err, _ = run_ssh_smart(
         ip,
         user,
@@ -4172,7 +4263,13 @@ class ClassFilterApp(tk.Tk):
         if self.is_busy:
             return
         prof_name, prof = get_active_profile(self.cfg)
-        computers = [c for c in prof.get("computers", []) if str(c.get("ip", "")).strip()]
+        all_computers = prof.get("computers", [])
+        indexed_computers = [
+            (orig_idx, comp)
+            for orig_idx, comp in enumerate(all_computers)
+            if str(comp.get("ip", "")).strip()
+        ]
+        computers = [comp for _, comp in indexed_computers]
         if not computers:
             messagebox.showwarning(
                 "Нет компьютеров",
@@ -4195,8 +4292,8 @@ class ClassFilterApp(tk.Tk):
             done = 0
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 fut_map = {
-                    pool.submit(check_host_connection, comp, user, password, port): idx
-                    for idx, comp in enumerate(computers)
+                    pool.submit(check_host_connection, comp, user, password, port): orig_idx
+                    for orig_idx, comp in indexed_computers
                 }
                 for fut in as_completed(fut_map):
                     idx = fut_map[fut]

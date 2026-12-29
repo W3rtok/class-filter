@@ -3,7 +3,7 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NAME="class-filter"
-VER="2.0.0"
+VER="2.0.1"
 SRC=""
 TOP="$HOME/rpmbuild"
 NO_KEY=0
@@ -234,6 +234,9 @@ exec /usr/bin/python3 /usr/share/class-filter/class_filter.py --agent "$@"
 AGENT
 chmod 755 %{buildroot}/usr/sbin/class-filter-apply
 
+/usr/bin/python3 %{SOURCE0} --print-ssh-wrapper > %{buildroot}/usr/sbin/class-filter-ssh-wrap
+chmod 755 %{buildroot}/usr/sbin/class-filter-ssh-wrap
+
 cat << 'DESK' > %{buildroot}/usr/share/applications/class-filter.desktop
 [Desktop Entry]
 Type=Application
@@ -314,12 +317,14 @@ if [ "$1" -eq 0 ]; then
   done
 
   rm -f /etc/sudoers.d/class-filter-student
+  rm -f /usr/sbin/class-filter-ssh-wrap
   rm -f /etc/ssh/sshd_config.d/89-class-filter-fast.conf /etc/ssh/sshd_config.d/90-class-filter.conf
   rm -f /var/lib/class-filter-student/.ssh/authorized_keys
   rm -f /etc/class-filter/role.json
   SSHD_CONF="/etc/ssh/sshd_config"
   if [ -f "$SSHD_CONF" ] && grep -Eq '^# BEGIN class-filter-(student|global)$' "$SSHD_CONF"; then
-    TMP_SSHD=$(mktemp)
+    TMP_SSHD=$(mktemp /etc/ssh/.class-filter.sshd.XXXXXX)
+    chmod 644 "$TMP_SSHD"
     awk '
       /^# BEGIN class-filter-global$/ { skip=1; next }
       /^# END class-filter-global$/ { skip=0; next }
@@ -328,9 +333,10 @@ if [ "$1" -eq 0 ]; then
       !skip { print }
     ' "$SSHD_CONF" > "$TMP_SSHD"
     if ! command -v sshd >/dev/null 2>&1 || sshd -t -f "$TMP_SSHD" >/dev/null 2>&1; then
-      cat "$TMP_SSHD" > "$SSHD_CONF"
+      mv -f "$TMP_SSHD" "$SSHD_CONF"
+    else
+      rm -f "$TMP_SSHD"
     fi
-    rm -f "$TMP_SSHD"
   fi
   if command -v systemctl >/dev/null 2>&1; then
     systemctl reload sshd >/dev/null 2>&1 || systemctl reload ssh >/dev/null 2>&1 || true
@@ -341,6 +347,7 @@ fi
 /usr/share/class-filter
 /usr/bin/class-filter
 /usr/sbin/class-filter-apply
+/usr/sbin/class-filter-ssh-wrap
 /usr/share/applications/class-filter.desktop
 /usr/share/icons/hicolor/256x256/apps/class-filter.png
 /usr/share/pixmaps/class-filter.png

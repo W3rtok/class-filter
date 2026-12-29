@@ -2,7 +2,7 @@
 
 Единое приложение для контроля интернета в компьютерном классе на базе **МОС 12 (ROSA Linux)**.
 
-Версия **2.0.0** работает на **нативном OpenSSH** (без `paramiko`, `pynacl` и `pip`), поддерживает роли **«Учитель»** и **«Ученик»**, автоматически настраивает быстрый `sshd` (`UseDNS no`), скрытую учётную запись агента и автоподхват ПК по `<hostname>.local`.
+Версия **2.0.1** работает на **нативном OpenSSH** (без `paramiko`, `pynacl` и `pip`), поддерживает роли **«Учитель»** и **«Ученик»**, автоматически настраивает быстрый `sshd` (`UseDNS no`), скрытую учётную запись агента и автоподхват ПК по `<hostname>.local`.
 
 ## Возможности
 
@@ -33,8 +33,8 @@
 
 - Создаёт скрытого пользователя `classfilter`.
 - Настраивает `sshd_config`: `UseDNS no`, `GSSAPIAuthentication no`, `Match User classfilter`.
-- Строгий `sudoers`: `classfilter ALL=(root) NOPASSWD: /usr/sbin/class-filter-apply`.
-- Устанавливает ключ учителя в `/var/lib/class-filter-student/.ssh/authorized_keys`.
+- Строгий `sudoers`: `classfilter ALL=(root) NOPASSWD: /usr/sbin/class-filter-apply --apply`.
+- Устанавливает ключ учителя в `/var/lib/class-filter-student/.ssh/authorized_keys` с опциями `command="/usr/sbin/class-filter-ssh-wrap",no-pty,...` — через ключ доступны только опрос статуса, применение политик и установка ключа, без shell.
 - Включает `avahi-daemon`, открывает `ssh` и `mdns` в брандмауэре.
 - Роль хранится в `/etc/class-filter/role.json`.
 
@@ -60,19 +60,19 @@ chmod +x build-rpm.sh
 Если `dnf` ругается на неподписанный пакет:
 
 ```bash
-sudo dnf install --nogpgcheck ~/class-filter-2.0.0-1.noarch.rpm
+sudo dnf install --nogpgcheck ~/class-filter-2.0.1-1.noarch.rpm
 ```
 
 ### Вариант 2. Установить готовый RPM без сборки
 
 ```bash
-sudo dnf install ~/class-filter-2.0.0-1.noarch.rpm
+sudo dnf install ~/class-filter-2.0.1-1.noarch.rpm
 ```
 
 или:
 
 ```bash
-sudo rpm -Uvh ~/class-filter-2.0.0-1.noarch.rpm
+sudo rpm -Uvh ~/class-filter-2.0.1-1.noarch.rpm
 ```
 
 ### Вариант 3. Установка через графический менеджер пакетов МОС
@@ -108,7 +108,7 @@ python3 class_filter.py
 ### Вариант 6. Клонировать конкретную версию (тег)
 
 ```bash
-git clone --branch v2.0.0 https://github.com/W3rtok/class-filter.git
+git clone --branch v2.0.1 https://github.com/W3rtok/class-filter.git
 cd class-filter
 ```
 
@@ -161,7 +161,7 @@ ssh -o BatchMode=yes classfilter@<ip-ученика> \
 Ожидаемый вывод:
 
 ```json
-{"agent": "class-filter-student", "version": "2.0.0", "hostname": "mos-xxxx", "active_user": "student"}
+{"agent": "class-filter-student", "version": "2.0.1", "hostname": "mos-xxxx", "active_user": "student"}
 ```
 
 ## Настройка программы
@@ -195,12 +195,12 @@ ssh -o BatchMode=yes classfilter@<ip-ученика> \
 
 - проверяет/доустанавливает `rpm-build`, `tkinter`, `openssh-clients`, `python3-pillow`;
 - ищет `class_filter.py` рядом с собой;
-- сверяет `APP_VERSION` с версией скрипта (`2.0.0`);
-- создаёт врапперы `/usr/bin/class-filter` и `/usr/sbin/class-filter-apply`;
+- сверяет `APP_VERSION` с версией скрипта (`2.0.1`);
+- создаёт врапперы `/usr/bin/class-filter`, `/usr/sbin/class-filter-apply` и `/usr/sbin/class-filter-ssh-wrap`;
 - обновляет кэш иконок/меню KDE (`kbuildsycoca5`/`6`), кладёт ярлык на рабочий стол;
 - при удалении убирает блоки `class-filter-*` из `sshd_config`, `sudoers`, `authorized_keys`, `role.json`.
 
-Имя файла: `class-filter-2.0.0-1.noarch.rpm`.
+Имя файла: `class-filter-2.0.1-1.noarch.rpm`.
 
 ## Структура репозитория
 

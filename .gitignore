@@ -1,4 +1,3 @@
-cat > .gitignore << 'EOF'
 # Конфиг с паролями — никогда не коммитить
 class_filter_config.json
 *.json
@@ -27,4 +26,3 @@ venv/
 .vscode/
 .idea/
 *.swp
-EOF
