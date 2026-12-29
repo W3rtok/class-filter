@@ -17,5 +17,11 @@ jobs:
         run: |
           python -m py_compile class_filter.py
           bash -n build-rpm.sh
+      - name: Verify version consistency
+        run: |
+          APP_VER=$(python -c "import class_filter_core; print(class_filter_core.APP_VERSION)")
+          RPM_VER=$(sed -n 's/^VER="\(.*\)"/\1/p' build-rpm.sh)
+          grep -q "Версия \*\*${APP_VER}\*\*" README.md
+          test "$APP_VER" = "$RPM_VER"
       - name: Run core tests
         run: python -m unittest discover -s tests -v

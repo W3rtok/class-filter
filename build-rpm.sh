@@ -3,7 +3,7 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NAME="class-filter"
-VER="2.0.3"
+VER="2.0.4"
 SRC=""
 TOP="$HOME/rpmbuild"
 EMBED_KEY=0
@@ -111,6 +111,11 @@ rm -rf "$TOP/BUILD/$NAME-$VER" "$TOP/BUILDROOT/$NAME-$VER-"* "$TOP/SPECS/$NAME.s
 mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 
 tr -d '\r' < "$SRC" | sed '1{/^#!/d}' > "$TOP/SOURCES/class_filter.py"
+if [ ! -f "$SCRIPT_DIR/class_filter_core.py" ]; then
+  echo "Ошибка: не найден модуль $SCRIPT_DIR/class_filter_core.py"
+  exit 1
+fi
+cp "$SCRIPT_DIR/class_filter_core.py" "$TOP/SOURCES/class_filter_core.py"
 
 if /usr/bin/python3 -c "from PIL import Image" 2>/dev/null; then
   /usr/bin/python3 - "$ICON_SRC" "$TOP/SOURCES/class-filter.png" << 'PY'
@@ -194,6 +199,7 @@ Requires:       $REQS
 Source0:        class_filter.py
 Source1:        class-filter.png
 Source2:        default_teacher_key.pub
+Source3:        class_filter_core.py
 EOF
 
 cat << 'EOF' >> "$TOP/SPECS/$NAME.spec"
@@ -212,6 +218,7 @@ mkdir -p %{buildroot}/usr/share/icons/hicolor/256x256/apps
 mkdir -p %{buildroot}/usr/share/pixmaps
 
 install -m 644 %{SOURCE0} %{buildroot}/usr/share/class-filter/class_filter.py
+install -m 644 %{SOURCE3} %{buildroot}/usr/share/class-filter/class_filter_core.py
 install -m 644 %{SOURCE2} %{buildroot}/usr/share/class-filter/default_teacher_key.pub
 install -m 644 %{SOURCE1} %{buildroot}/usr/share/icons/hicolor/256x256/apps/class-filter.png
 install -m 644 %{SOURCE1} %{buildroot}/usr/share/pixmaps/class-filter.png

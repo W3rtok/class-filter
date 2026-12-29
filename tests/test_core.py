@@ -29,6 +29,7 @@ if os.name != "posix":
             sys.modules[_name] = _m
 
 import class_filter as cf  # noqa: E402
+import class_filter_core as core  # noqa: E402
 
 BASH = None
 for _cand in ("/bin/bash", r"C:\Program Files\Git\bin\bash.exe"):
@@ -95,28 +96,28 @@ class KeyGenerationTests(unittest.TestCase):
         if not keygen:
             self.skipTest("ssh-keygen не найден")
         with tempfile.TemporaryDirectory() as td:
-            orig_dir, orig_priv, orig_pub = cf.TEACHER_KEY_DIR, cf.TEACHER_KEY_FILE, cf.TEACHER_PUB_FILE
-            cf.TEACHER_KEY_DIR = td
-            cf.TEACHER_KEY_FILE = os.path.join(td, "id_ed25519")
-            cf.TEACHER_PUB_FILE = cf.TEACHER_KEY_FILE + ".pub"
+            orig_dir, orig_priv, orig_pub = core.TEACHER_KEY_DIR, core.TEACHER_KEY_FILE, core.TEACHER_PUB_FILE
+            core.TEACHER_KEY_DIR = td
+            core.TEACHER_KEY_FILE = os.path.join(td, "id_ed25519")
+            core.TEACHER_PUB_FILE = core.TEACHER_KEY_FILE + ".pub"
             try:
-                cf.ensure_teacher_ssh_key(overwrite=False)
-                with open(cf.TEACHER_PUB_FILE, encoding="utf-8") as f:
+                core.ensure_teacher_ssh_key(overwrite=False)
+                with open(core.TEACHER_PUB_FILE, encoding="utf-8") as f:
                     old_pub = f.read()
-                orig_run = cf.subprocess.run
-                cf.subprocess.run = lambda *a, **kw: types.SimpleNamespace(
+                orig_run = core.subprocess.run
+                core.subprocess.run = lambda *a, **kw: types.SimpleNamespace(
                     returncode=1, stdout="", stderr="simulated failure"
                 )
                 try:
                     with self.assertRaises(RuntimeError):
-                        cf.ensure_teacher_ssh_key(overwrite=True)
+                        core.ensure_teacher_ssh_key(overwrite=True)
                 finally:
-                    cf.subprocess.run = orig_run
-                with open(cf.TEACHER_PUB_FILE, encoding="utf-8") as f:
+                    core.subprocess.run = orig_run
+                with open(core.TEACHER_PUB_FILE, encoding="utf-8") as f:
                     self.assertEqual(f.read(), old_pub)
                 self.assertEqual(len(os.listdir(td)), 2, "временные файлы не должны остаться")
             finally:
-                cf.TEACHER_KEY_DIR, cf.TEACHER_KEY_FILE, cf.TEACHER_PUB_FILE = orig_dir, orig_priv, orig_pub
+                core.TEACHER_KEY_DIR, core.TEACHER_KEY_FILE, core.TEACHER_PUB_FILE = orig_dir, orig_priv, orig_pub
 
 
 class AuthCancelTests(unittest.TestCase):
@@ -161,6 +162,109 @@ class GeneratedScriptsTests(unittest.TestCase):
             )
             # В тесте нет настоящего ключа/authorized_keys — главное, что команда не «Отклонено»
             self.assertNotIn("Отклонено".encode("utf-8"), p.stdout + p.stderr)
+
+
+class ConfigAndProfileTests(unittest.TestCase):
+    def test_legacy_hostname_dropped_until_verified(self):
+        prof = core._normalize_profile(
+            {"computers": [{"name": "ПК-1", "ip": "192.168.2.10", "hostname": "evil"}]}
+        )
+        self.assertNotIn("hostname", prof["computers"][0])
+        prof2 = core._normalize_profile(
+            {
+                "computers": [
+                    {
+                        "name": "ПК-1",
+                        "ip": "192.168.2.10",
+                        "hostname": "pc1",
+                        "host_key_fp": "SHA256:aaa",
+                    }
+                ]
+            }
+        )
+        self.assertEqual(prof2["computers"][0]["hostname"], "pc1")
+        self.assertEqual(prof2["computers"][0]["host_key_fp"], "SHA256:aaa")
+
+    def test_check_updates_flag_defaults_and_persists(self):
+        with tempfile.TemporaryDirectory() as td:
+            orig = core.CONFIG_FILE
+            core.CONFIG_FILE = os.path.join(td, "config.json")
+            try:
+                cfg, err = core.load_config()
+                self.assertIsNone(err)
+                self.assertTrue(cfg["check_updates"])
+                cfg["check_updates"] = False
+                core.save_config(cfg)
+                cfg2, err2 = core.load_config()
+                self.assertIsNone(err2)
+                self.assertFalse(cfg2["check_updates"])
+            finally:
+                core.CONFIG_FILE = orig
+
+
+class StudentSetupScriptTests(unittest.TestCase):
+    def test_backup_and_rollback_hooks_present(self):
+        script = core.build_local_student_setup_script(["ssh-ed25519 AAAA test"])
+        self.assertIn("CF_BACKUP_DIR=", script)
+        self.assertIn("cf_restore", script)
+        self.assertIn("trap 'rc=$?", script)
+        if BASH:
+            p = subprocess.run([BASH, "-n"], input=script.encode("utf-8"), capture_output=True)
+            self.assertEqual(p.returncode, 0, p.stderr.decode(errors="replace"))
+
+    def test_backup_and_rollback_restores_files(self):
+        if not BASH:
+            self.skipTest("bash не найден")
+        script = core.build_local_student_setup_script(["ssh-ed25519 AAAA test"])
+        start = script.index("CF_BACKUP_DIR=")
+        end = script.index("trap 'rc=$?")
+        block = "\n".join(
+            ln for ln in script[start:end].splitlines()
+            if not ln.startswith("CF_BACKUP_DIR=") and not ln.startswith("CF_PROTECTED=")
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_unix = os.path.abspath(td).replace("\\", "/").replace("C:", "/c")
+            p1 = os.path.join(td, "sshd_config")
+            with open(p1, "w", encoding="utf-8") as f:
+                f.write("orig\n")
+            sim = f'''
+set -e
+CF_BACKUP_DIR="{td_unix}/backup"
+CF_BACKUP_OK=0
+CF_PROTECTED="{td_unix}/sshd_config {td_unix}/created"
+{block}
+cf_backup
+echo "MODIFIED" > "{td_unix}/sshd_config"
+echo "NEW" > "{td_unix}/created"
+cf_restore
+'''
+            p = subprocess.run([BASH, "-c", sim], capture_output=True)
+            self.assertEqual(p.returncode, 0, p.stderr.decode(errors="replace"))
+            with open(p1, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "orig\n")
+            self.assertFalse(os.path.exists(os.path.join(td, "created")))
+
+    def test_authorized_keys_restricted_upgrade(self):
+        if not BASH:
+            self.skipTest("bash не найден")
+        student = core.build_local_student_setup_script(
+            ["ssh-ed25519 AAAA2 teacher@pc"], disable_password_auth=True
+        )
+        start = student.index("AUTH_NEW=$(mktemp")
+        end = student.index('mv -f "$AUTH_NEW" "$AUTH_FILE"') + len('mv -f "$AUTH_NEW" "$AUTH_FILE"')
+        block = student[start:end]
+        with tempfile.TemporaryDirectory() as td:
+            auth = os.path.join(td, "authorized_keys")
+            with open(auth, "w", encoding="utf-8") as f:
+                f.write("ssh-ed25519 AAAA1 old@pc\n# comment\n")
+            script = block.replace("/etc/ssh/.cf_authorized_keys.XXXXXX", os.path.join(td, ".ak.XXXXXX"))
+            script = f'AUTH_FILE="{auth}"\n{script}'
+            p = subprocess.run([BASH, "-c", script], capture_output=True)
+            self.assertEqual(p.returncode, 0, p.stderr.decode(errors="replace"))
+            with open(auth, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+            expected = core.RESTRICTED_KEY_OPTS
+            self.assertEqual(lines, [f"{expected} ssh-ed25519 AAAA1", "# comment", f"{expected} ssh-ed25519 AAAA2"])
 
 
 if __name__ == "__main__":

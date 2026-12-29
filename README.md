@@ -2,7 +2,7 @@
 
 Единое приложение для контроля интернета в компьютерном классе на базе **МОС 12 (ROSA Linux)**.
 
-Версия **2.0.3** работает на **нативном OpenSSH** (без `paramiko`, `pynacl` и `pip`), поддерживает роли **«Учитель»** и **«Ученик»**, автоматически настраивает быстрый `sshd` (`UseDNS no`), скрытую учётную запись агента и автоподхват ПК по `<hostname>.local`.
+Версия **2.0.4** работает на **нативном OpenSSH** (без `paramiko`, `pynacl` и `pip`), поддерживает роли **«Учитель»** и **«Ученик»**, автоматически настраивает быстрый `sshd` (`UseDNS no`), скрытую учётную запись агента и автоподхват ПК по `<hostname>.local`.
 
 ## Возможности
 
@@ -62,19 +62,19 @@ chmod +x build-rpm.sh
 Если `dnf` ругается на неподписанный пакет:
 
 ```bash
-sudo dnf install --nogpgcheck ~/class-filter-2.0.3-1.noarch.rpm
+sudo dnf install --nogpgcheck ~/class-filter-2.0.4-1.noarch.rpm
 ```
 
 ### Вариант 2. Установить готовый RPM без сборки
 
 ```bash
-sudo dnf install ~/class-filter-2.0.3-1.noarch.rpm
+sudo dnf install ~/class-filter-2.0.4-1.noarch.rpm
 ```
 
 или:
 
 ```bash
-sudo rpm -Uvh ~/class-filter-2.0.3-1.noarch.rpm
+sudo rpm -Uvh ~/class-filter-2.0.4-1.noarch.rpm
 ```
 
 ### Вариант 3. Установка через графический менеджер пакетов МОС
@@ -110,7 +110,7 @@ python3 class_filter.py
 ### Вариант 6. Клонировать конкретную версию (тег)
 
 ```bash
-git clone --branch v2.0.3 https://github.com/W3rtok/class-filter.git
+git clone --branch v2.0.4 https://github.com/W3rtok/class-filter.git
 cd class-filter
 ```
 
@@ -163,7 +163,7 @@ ssh -o BatchMode=yes classfilter@<ip-ученика> \
 Ожидаемый вывод:
 
 ```json
-{"agent": "class-filter-student", "version": "2.0.3", "hostname": "mos-xxxx", "active_user": "student"}
+{"agent": "class-filter-student", "version": "2.0.4", "hostname": "mos-xxxx", "active_user": "student"}
 ```
 
 ## Настройка программы
@@ -189,6 +189,12 @@ ssh -o BatchMode=yes classfilter@<ip-ученика> \
 
 Имя `<hostname>` и адрес `<hostname>.local` сохраняются в профиль **только после проверки**, что mDNS-имя отдаёт тот же отпечаток ключа, что и доверенный IP. При автопоиске пароль по умолчанию **не** отправляется найденным SSH-портам; для первичной привязки по паролю предусмотрен отдельный флажок с подтверждением.
 
+### Проверка обновлений и смена ключа учителя
+
+- При запуске программа обращается к GitHub API за информацией о новом релизе. Отключить можно в «Настройки ПК и SSH» → снять галочку «Проверять новые версии на GitHub при запуске» (сохраняется в конфиге как `check_updates`).
+- При пересоздании SSH-ключа учителя программа предлагает сразу развернуть новый ключ на ПК текущего кабинета. Если отказаться, обновите ключ вручную кнопкой «Развернуть ключ на ПК этого кабинета» или загрузите новый `teacher_key.pub` на учеников.
+- Настройка ПК ученика перед изменениями сохраняет копии `sshd_config`, `sudoers`, `authorized_keys` и `role.json` в `/var/lib/class-filter/backup-<дата>/`; при сбое настройки выполняется автоматический откат.
+
 ## Сборка RPM
 
 ```bash
@@ -199,19 +205,22 @@ ssh -o BatchMode=yes classfilter@<ip-ученика> \
 
 - проверяет/доустанавливает `rpm-build`, `tkinter`, `openssh-clients`, `python3-pillow`;
 - ищет `class_filter.py` рядом с собой;
-- сверяет `APP_VERSION` с версией скрипта (`2.0.3`);
+- сверяет `APP_VERSION` с версией скрипта (`2.0.4`);
 - создаёт врапперы `/usr/bin/class-filter`, `/usr/sbin/class-filter-apply` и `/usr/sbin/class-filter-ssh-wrap`;
 - обновляет кэш иконок/меню KDE (`kbuildsycoca5`/`6`), кладёт ярлык на рабочий стол;
 - при полном удалении (`$1 -eq 0`) убирает блоки `class-filter-*` из `sshd_config`, `sudoers`, `authorized_keys`, `role.json`, обёртку и пользователя `classfilter`.
 
-Имя файла: `class-filter-2.0.3-1.noarch.rpm`.
+Имя файла: `class-filter-2.0.4-1.noarch.rpm`.
 
 ## Структура репозитория
 
 ```
 .
-├── class_filter.py
+├── class_filter.py            # GUI, привилегии, запуск агента
+├── class_filter_core.py       # чистое ядро: конфиг, валидация, политики, SSH
 ├── build-rpm.sh
+├── tests/test_core.py
+├── .github/workflows/tests.yml
 ├── icon.png
 ├── README.md
 └── LICENSE
