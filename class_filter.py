@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Контроль интернета в классе v2.0.2 (единое приложение: Учитель + Ученик).
+"""Контроль интернета в классе v2.0.3 (единое приложение: Учитель + Ученик).
 
-Архитектура v2.0.2:
+Архитектура v2.0.3:
   - 100% нативный OpenSSH (/usr/bin/ssh) — ноль зависимостей от paramiko / pynacl / pip.
   - Автоматическое отключение UseDNS и GSSAPI на ПК учеников (подключение за < 0.5 сек).
   - Умная работа с динамическими IP (DHCP): автоподхват <hostname>.local при смене IP.
@@ -48,7 +48,7 @@ from logging.handlers import RotatingFileHandler
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.0.3"
 UPDATE_CHECK_URL = "https://api.github.com/repos/W3rtok/class-filter/releases/latest"
 
 AGENT_USER = "classfilter"
@@ -185,6 +185,7 @@ def extract_domain(url_text: str) -> str:
 
 
 def validate_agent_url(url_text: str) -> Optional[str]:
+    """Проверяет URL, который учитель открывает на ПК учеников."""
     if not isinstance(url_text, str):
         return None
     text = url_text.strip()
@@ -192,13 +193,29 @@ def validate_agent_url(url_text: str) -> Optional[str]:
         return None
     if any(ord(ch) < 32 or ch.isspace() for ch in text):
         return None
-    parsed = urlparse(text)
+    try:
+        parsed = urlparse(text)
+        _ = parsed.port  # выбрасывает ValueError при некорректном порте
+    except ValueError:
+        return None
     if parsed.scheme not in ("http", "https"):
+        return None
+    if parsed.username is not None or parsed.password is not None:
         return None
     host = (parsed.hostname or "").lower().strip(".")
     if host.startswith("www."):
         host = host[4:]
-    if host != "localhost" and not is_valid_domain(host):
+    if not host:
+        return None
+    # Локальные адреса на ПК ученика бессмысленны и могут использоваться для обхода политики
+    if host == "localhost" or host.endswith(".localhost"):
+        return None
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return None
+    except ValueError:
+        pass
+    if not is_valid_domain(to_punycode(host)):
         return None
     return text
 
@@ -600,7 +617,7 @@ def _agent_launch_urls(urls: List[str], enabled: bool) -> Tuple[bool, str]:
 
 
 def run_agent_cli(args: List[str]) -> int:
-    if "--status" in args:
+    if args == ["--agent", "--status"]:
         active_user, _, _, _ = _agent_find_active_session()
         info = {
             "agent": "class-filter-student",
@@ -610,6 +627,13 @@ def run_agent_cli(args: List[str]) -> int:
         }
         print(json.dumps(info, ensure_ascii=False))
         return 0
+
+    if args != ["--agent", "--apply"]:
+        print(
+            "Использование: class_filter.py --agent --status | --agent --apply",
+            file=sys.stderr,
+        )
+        return 2
 
     if os.geteuid() != 0:
         print(
@@ -1104,11 +1128,22 @@ class PrivilegeManager:
             if proc is not None and proc.poll() is None:
                 _kill_process_tree(proc)
 
-    def verify_password(self, password: str) -> Tuple[bool, str]:
+    def verify_password(
+        self, password: str, is_cancelled: Optional[Callable[[], bool]] = None
+    ) -> Tuple[bool, str]:
+        cancelled = is_cancelled or (lambda: False)
+
+        def commit(method: str, label: str) -> Tuple[bool, str]:
+            # Пользователь мог закрыть диалог, пока проверка шла в фоне
+            if cancelled():
+                return False, "Проверка отменена"
+            self.method = method
+            self._password = "" if method == "root" else password
+            LOG.info("Авторизация суперпользователя подтверждена (%s)", label)
+            return True, f"Права суперпользователя подтверждены ({label})"
+
         if os.geteuid() == 0:
-            self.method = "root"
-            self._password = ""
-            return True, "Запущено от имени root"
+            return commit("root", "root")
 
         if not password:
             return False, "Введите пароль суперпользователя."
@@ -1134,15 +1169,15 @@ class PrivilegeManager:
                 err_s = err_s.strip()
                 if res_code == 0 and out_s == "0":
                     if "__SUDO_PROMPT__:" in err_s:
-                        self.method = "sudo"
-                        self._password = password
-                        LOG.info("Авторизация суперпользователя подтверждена (sudo)")
-                        return True, "Права суперпользователя подтверждены (sudo)"
+                        return commit("sudo", "sudo")
                     sudo_nopasswd = True
                 if "not in the sudoers" in err_s.lower():
                     sudo_not_allowed = True
             except Exception as e:
                 LOG.warning("Проверка sudo завершилась исключением: %s", e)
+
+        if cancelled():
+            return False, "Проверка отменена"
 
         su_bin = shutil.which("su")
         if su_bin:
@@ -1150,10 +1185,10 @@ class PrivilegeManager:
                 [su_bin, "-c", "echo __ROOT_OK__", "root"], password, timeout=8.0
             )
             if rc == 0 and "__ROOT_OK__" in out:
-                self.method = "su"
-                self._password = password
-                LOG.info("Авторизация суперпользователя подтверждена (su root)")
-                return True, "Права суперпользователя подтверждены (root)"
+                return commit("su", "su root")
+
+        if cancelled():
+            return False, "Проверка отменена"
 
         if sudo_nopasswd and su_bin:
             cur_u = getpass.getuser()
@@ -1161,11 +1196,10 @@ class PrivilegeManager:
                 [su_bin, "-c", "echo __USR_OK__", cur_u], password, timeout=8.0
             )
             if rc_u == 0 and "__USR_OK__" in out_u:
-                self.method = "sudo"
-                self._password = password
-                LOG.info("Авторизация суперпользователя подтверждена (sudo NOPASSWD)")
-                return True, "Права суперпользователя подтверждены (sudo)"
+                return commit("sudo", "sudo NOPASSWD")
 
+        if cancelled():
+            return False, "Проверка отменена"
         if sudo_not_allowed:
             return False, "Неверный пароль root (текущий пользователь не входит в sudoers)."
         return False, "Неверный пароль суперпользователя (sudo / root)."
@@ -1754,35 +1788,78 @@ def ensure_teacher_ssh_key(overwrite: bool = False) -> Tuple[str, str]:
             return TEACHER_KEY_FILE, pub
 
     if overwrite:
-        for p in (TEACHER_KEY_FILE, TEACHER_PUB_FILE):
-            if os.path.exists(p):
-                os.unlink(p)
+        # Генерируем новую пару во временные файлы и заменяем атомарно:
+        # при сбое ssh-keygen старый рабочий ключ не теряется.
+        fd_priv, tmp_priv = tempfile.mkstemp(prefix=".id_ed25519.", dir=TEACHER_KEY_DIR)
+        os.close(fd_priv)
+        os.chmod(tmp_priv, 0o600)
+        os.unlink(tmp_priv)
+        tmp_pub = tmp_priv + ".pub"
 
-    ssh_keygen = shutil.which("ssh-keygen")
-    if not ssh_keygen:
-        raise RuntimeError("Не найдена утилита ssh-keygen (установите пакет openssh-clients).")
+        ssh_keygen = shutil.which("ssh-keygen")
+        if not ssh_keygen:
+            raise RuntimeError("Не найдена утилита ssh-keygen (установите пакет openssh-clients).")
 
-    res = subprocess.run(
-        [
-            ssh_keygen,
-            "-t",
-            "ed25519",
-            "-N",
-            "",
-            "-C",
-            f"class-filter-{socket.gethostname()}",
-            "-f",
-            TEACHER_KEY_FILE,
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(res.stderr.strip() or "Ошибка ssh-keygen")
-    os.chmod(TEACHER_KEY_FILE, 0o600)
-    os.chmod(TEACHER_PUB_FILE, 0o644)
+        try:
+            res = subprocess.run(
+                [
+                    ssh_keygen,
+                    "-q",
+                    "-t",
+                    "ed25519",
+                    "-N",
+                    "",
+                    "-C",
+                    f"class-filter-{socket.gethostname()}",
+                    "-f",
+                    tmp_priv,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0 or not os.path.isfile(tmp_pub):
+                raise RuntimeError(res.stderr.strip() or "Ошибка ssh-keygen")
+            os.chmod(tmp_priv, 0o600)
+            os.chmod(tmp_pub, 0o644)
+            os.replace(tmp_priv, TEACHER_KEY_FILE)
+            os.replace(tmp_pub, TEACHER_PUB_FILE)
+        finally:
+            for p in (tmp_priv, tmp_pub):
+                if os.path.exists(p):
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+    else:
+        ssh_keygen = shutil.which("ssh-keygen")
+        if not ssh_keygen:
+            raise RuntimeError("Не найдена утилита ssh-keygen (установите пакет openssh-clients).")
+
+        res = subprocess.run(
+            [
+                ssh_keygen,
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                f"class-filter-{socket.gethostname()}",
+                "-f",
+                TEACHER_KEY_FILE,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(res.stderr.strip() or "Ошибка ssh-keygen")
+        os.chmod(TEACHER_KEY_FILE, 0o600)
+        os.chmod(TEACHER_PUB_FILE, 0o644)
+
     pub = read_teacher_public_key()
     if not pub:
         raise RuntimeError("Не удалось прочитать созданный публичный ключ")
@@ -2256,12 +2333,19 @@ def _base_ssh_args(port: int, connect_timeout: int) -> List[str]:
     ]
 
 
-def _classify_ssh_error(stderr: str) -> Tuple[str, str]:
-    """Различает сетевую ошибку (offline) и ошибку авторизации (auth_error), сохраняя реальный текст."""
+def _classify_ssh_error(stderr: str, rc: int = 255) -> Tuple[str, str]:
+    """Различает ошибку команды (rc != 255), сеть (offline) и авторизацию (auth_error)."""
     low = (stderr or "").lower()
     clean = " | ".join(ln.strip() for ln in (stderr or "").splitlines() if ln.strip())
     if not clean:
+        if rc == 0:
+            return "ok", ""
+        if rc != 255:
+            return "cmd_error", f"Команда на ПК завершилась с кодом {rc}"
         return "ssh_error", "Неизвестная ошибка SSH"
+
+    if rc != 255:
+        return "cmd_error", f"Команда на ПК завершилась с кодом {rc}: {clean}"
 
     if (
         "host key verification failed" in low
@@ -2747,7 +2831,7 @@ def probe_ssh_host(ip: str, user: str, password: str, port: int) -> Dict[str, st
             "details": "SSH OK (режим ученика не активирован)",
         }
 
-    err_kind, err_msg = _classify_ssh_error(err)
+    err_kind, err_msg = _classify_ssh_error(err, rc)
     return {
         "ip": ip,
         "hostname": "",
@@ -2811,9 +2895,10 @@ def discover_hosts_in_network(
         "agent": 0,
         "ssh_ok": 1,
         "auth_error": 2,
-        "ssh_error": 3,
-        "host_key_changed": 4,
-        "offline": 5,
+        "cmd_error": 3,
+        "ssh_error": 4,
+        "host_key_changed": 5,
+        "offline": 6,
     }
     results.sort(
         key=lambda r: (
@@ -2847,7 +2932,7 @@ def deploy_key_to_host(
     )
     if rc == 0:
         return label, True, "Ключ установлен"
-    _, msg = _classify_ssh_error(err)
+    _, msg = _classify_ssh_error(err, rc)
     return label, False, msg
 
 
@@ -2893,7 +2978,7 @@ def check_host_connection(
         return label, "online", "SSH OK" + via, ms, hname, fp, mdns_ok
 
     if rc == 255:
-        status_kind, err_msg = _classify_ssh_error(err)
+        status_kind, err_msg = _classify_ssh_error(err, rc)
         return label, status_kind, err_msg, ms, "", "", False
 
     clean_err = (err or out or f"Код ошибки {rc}").strip()
@@ -3056,6 +3141,8 @@ class SuperuserAuthDialog(tk.Toplevel):
         super().__init__(parent)
         self.priv = priv
         self.authenticated = False
+        self._closed = False
+        self._verify_seq = 0
 
         self.title(f"Контроль интернета (v{APP_VERSION}) — Вход администратора")
         self.protocol("WM_DELETE_WINDOW", self._on_cancel)
@@ -3104,14 +3191,22 @@ class SuperuserAuthDialog(tk.Toplevel):
         self.after(50, self.pw_entry.focus_force)
 
     def _on_cancel(self):
+        self._closed = True
+        self._verify_seq += 1
         self.authenticated = False
         self.destroy()
 
     def _on_submit(self):
+        if self._closed or self.btn_ok.instate(["disabled"]):
+            return
         pw = self.pw_var.get()
         if not pw:
             self.msg_label.config(text="Введите пароль.", foreground="#c0392b")
             return
+
+        seq = self._verify_seq
+        # Флаги проверяются из фонового потока — без вызовов Tk из потока
+        is_cancelled = lambda: self._closed or self._verify_seq != seq
 
         self.btn_ok.config(state="disabled")
         self.pw_entry.config(state="disabled")
@@ -3119,10 +3214,11 @@ class SuperuserAuthDialog(tk.Toplevel):
 
         def on_done(result: object) -> None:
             ok, msg = result  # type: ignore[misc]
-            if not self.winfo_exists():
+            if is_cancelled() or not self.winfo_exists():
                 return
             if ok:
                 self.authenticated = True
+                self._closed = True
                 self.destroy()
             else:
                 self.btn_ok.config(state="normal")
@@ -3133,7 +3229,7 @@ class SuperuserAuthDialog(tk.Toplevel):
 
         run_in_background(
             self,
-            lambda _prog: self.priv.verify_password(pw),
+            lambda _prog: self.priv.verify_password(pw, is_cancelled=is_cancelled),
             on_done=on_done,
             on_error=lambda e: on_done((False, f"Ошибка проверки пароля: {e}")),
         )
@@ -4540,6 +4636,7 @@ class ClassFilterApp(tk.Tk):
 
         tree.tag_configure("online", foreground="#1e8449")
         tree.tag_configure("auth_error", foreground="#b9770e")
+        tree.tag_configure("cmd_error", foreground="#b9770e")
         tree.tag_configure("ssh_error", foreground="#b9770e")
         tree.tag_configure("host_key_changed", foreground="#8e44ad")
         tree.tag_configure("offline", foreground="#c0392b")
@@ -4547,6 +4644,7 @@ class ClassFilterApp(tk.Tk):
         status_titles = {
             "online": "ОНЛАЙН",
             "auth_error": "ОШИБКА КЛЮЧА",
+            "cmd_error": "ОШИБКА КОМАНДЫ",
             "ssh_error": "ОШИБКА SSH",
             "host_key_changed": "КЛЮЧ ПК ИЗМЕНИЛСЯ",
             "offline": "ОФЛАЙН",
@@ -5096,6 +5194,7 @@ class ClassFilterApp(tk.Tk):
         tree.tag_configure("agent", foreground="#1e8449")
         tree.tag_configure("ssh_ok", foreground="#1f618d")
         tree.tag_configure("auth_error", foreground="#b9770e")
+        tree.tag_configure("cmd_error", foreground="#b9770e")
         tree.tag_configure("ssh_error", foreground="#c0392b")
         tree.tag_configure("host_key_changed", foreground="#8e44ad")
 

@@ -3,7 +3,7 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NAME="class-filter"
-VER="2.0.2"
+VER="2.0.3"
 SRC=""
 TOP="$HOME/rpmbuild"
 EMBED_KEY=0
