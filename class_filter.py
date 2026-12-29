@@ -817,6 +817,9 @@ CONFIG_FILE = os.path.join(USER_HOME, ".config", "class_filter_config.json")
 TEACHER_KEY_DIR = os.path.join(USER_HOME, ".config", "class-filter")
 TEACHER_KEY_FILE = os.path.join(TEACHER_KEY_DIR, "id_ed25519")
 TEACHER_PUB_FILE = TEACHER_KEY_FILE + ".pub"
+KNOWN_HOSTS_FILE = os.path.join(TEACHER_KEY_DIR, "known_hosts")
+SSH_USER_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$")
+HOST_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,253}$")
 LOG_DIR = os.path.join(USER_HOME, ".local", "share", "class-filter")
 LOG_FILE = os.path.join(LOG_DIR, "class-filter.log")
 
@@ -1290,6 +1293,9 @@ def build_local_student_setup_script(
     - Создаёт скрытого системного пользователя classfilter и строгий sudoers.
     - Включает avahi-daemon (для <hostname>.local при смене IP по DHCP) и открывает порты SSH/mDNS.
     """
+    if pairing_password and ("\n" in pairing_password or "\r" in pairing_password):
+        raise ValueError("Пароль привязки не должен содержать переводы строк")
+    pub_keys = extract_valid_ssh_keys("\n".join(pub_keys))
     script_self = os.path.abspath(__file__)
     keys_b64 = base64.b64encode(
         ("\n".join(pub_keys) + ("\n" if pub_keys else "")).encode("utf-8")
@@ -1606,8 +1612,8 @@ def read_teacher_public_key() -> Optional[str]:
         return None
     try:
         with open(TEACHER_PUB_FILE, "r", encoding="utf-8") as f:
-            line = f.read().strip()
-        return line if line else None
+            keys = extract_valid_ssh_keys(f.read())
+        return "\n".join(keys) if keys else None
     except OSError:
         return None
 
@@ -1814,7 +1820,8 @@ def _normalize_profile(raw: object) -> dict:
     prof = json.loads(json.dumps(DEFAULT_PROFILE))
     if not isinstance(raw, dict):
         return prof
-    prof["ssh_user"] = str(raw.get("ssh_user", prof["ssh_user"])).strip() or AGENT_USER
+    raw_user = str(raw.get("ssh_user", prof["ssh_user"])).strip()
+    prof["ssh_user"] = raw_user if SSH_USER_RE.fullmatch(raw_user) else AGENT_USER
     prof["ssh_password"] = str(raw.get("ssh_password", ""))
     try:
         prof["ssh_port"] = int(raw.get("ssh_port", 22))
@@ -1934,16 +1941,110 @@ def _clean_ssh_env() -> Dict[str, str]:
     return env
 
 
+def validated_ssh_user(user: str) -> str:
+    """Проверяет логин SSH: запрещает опции -o... и любые служебные символы."""
+    clean = str(user or "").strip()
+    if not SSH_USER_RE.fullmatch(clean):
+        raise ValueError(
+            "Некорректный логин SSH: разрешены латинские буквы, цифры, '_', '.', '-' (не в начале)"
+        )
+    return clean
+
+
+def validated_ssh_target(user: str, host: str) -> str:
+    """Возвращает безопасный аргумент user@host для OpenSSH."""
+    safe_user = validated_ssh_user(user)
+    safe_host = str(host or "").strip()
+    if not HOST_NAME_RE.fullmatch(safe_host) or safe_host.startswith("-"):
+        raise ValueError(f"Некорректный адрес ПК: {safe_host!r}")
+    return f"{safe_user}@{safe_host}"
+
+
+def _ensure_known_hosts_file() -> None:
+    os.makedirs(TEACHER_KEY_DIR, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(TEACHER_KEY_DIR, 0o700)
+    except OSError:
+        pass
+    if not os.path.exists(KNOWN_HOSTS_FILE):
+        fd = os.open(KNOWN_HOSTS_FILE, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.close(fd)
+    else:
+        try:
+            os.chmod(KNOWN_HOSTS_FILE, 0o600)
+        except OSError:
+            pass
+
+
+def list_known_hosts() -> Dict[str, List[str]]:
+    """Возвращает {хост: [SHA256-отпечатки]} из файла доверенных ключей ПК."""
+    _ensure_known_hosts_file()
+    result: Dict[str, List[str]] = {}
+    try:
+        with open(KNOWN_HOSTS_FILE, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3 or parts[0].startswith("#"):
+                    continue
+                fp = ssh_key_fingerprint(f"{parts[1]} {parts[2]}")
+                if fp:
+                    fps = result.setdefault(parts[0], [])
+                    if fp not in fps:
+                        fps.append(fp)
+    except OSError:
+        pass
+    return result
+
+
+def forget_known_host(host: str) -> int:
+    """Удаляет доверенные ключи для хоста (или все при '*')."""
+    _ensure_known_hosts_file()
+    try:
+        with open(KNOWN_HOSTS_FILE, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return 0
+    target = str(host or "").strip()
+    kept: List[str] = []
+    removed = 0
+    for line in lines:
+        parts = line.split()
+        if not parts or parts[0].startswith("#"):
+            kept.append(line)
+            continue
+        token = parts[0].strip(",")
+        match = (
+            target == "*"
+            or token == target
+            or token == f"[{target}]"
+            or token.startswith(f"[{target}]:")
+        )
+        if match:
+            removed += 1
+        else:
+            kept.append(line)
+    if removed:
+        tmp = KNOWN_HOSTS_FILE + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.writelines(kept)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, KNOWN_HOSTS_FILE)
+        LOG.info("Сброшено доверенных ключей SSH: %d (хост: %s)", removed, target)
+    return removed
+
+
 def _base_ssh_args(port: int, connect_timeout: int) -> List[str]:
+    _ensure_known_hosts_file()
     ssh_bin = shutil.which("ssh") or "/usr/bin/ssh"
     return [
         ssh_bin,
         "-p",
         str(port),
         "-o",
-        "StrictHostKeyChecking=no",
+        "StrictHostKeyChecking=accept-new",
         "-o",
-        "UserKnownHostsFile=/dev/null",
+        f"UserKnownHostsFile={KNOWN_HOSTS_FILE}",
         "-o",
         "GlobalKnownHostsFile=/dev/null",
         "-o",
@@ -1967,6 +2068,17 @@ def _classify_ssh_error(stderr: str) -> Tuple[str, str]:
     clean = " | ".join(ln.strip() for ln in (stderr or "").splitlines() if ln.strip())
     if not clean:
         return "ssh_error", "Неизвестная ошибка SSH"
+
+    if (
+        "host key verification failed" in low
+        or "remote host identification has changed" in low
+        or "hostkey verification" in low
+    ):
+        return (
+            "host_key_changed",
+            "Отпечаток ключа ПК изменился — подключение отклонено (защита от подмены). "
+            "Проверьте ПК/IP и сбросьте доверие кнопкой «Ключи ПК» в главном окне.",
+        )
 
     net_markers = (
         "no route to host",
@@ -2006,7 +2118,14 @@ def _ssh_exec_key(
     connect_timeout: int,
     cmd_timeout: int,
 ) -> Tuple[int, str, str]:
-    cmd = _base_ssh_args(port, connect_timeout) + [
+    try:
+        target = validated_ssh_target(user, host)
+        safe_port = int(port)
+        if not (1 <= safe_port <= 65535):
+            raise ValueError("Некорректный порт SSH")
+    except ValueError as e:
+        return 255, "", str(e)
+    cmd = _base_ssh_args(safe_port, connect_timeout) + [
         "-o",
         "BatchMode=yes",
         "-o",
@@ -2019,7 +2138,7 @@ def _ssh_exec_key(
         "IdentitiesOnly=yes",
         "-i",
         key_file,
-        f"{user}@{host}",
+        target,
         remote_cmd,
     ]
     try:
@@ -2054,6 +2173,13 @@ def _ssh_exec_password(
     cmd_timeout: int,
 ) -> Tuple[int, str, str]:
     """Вход по паролю через стандартный SSH_ASKPASS без контроля терминала (stdin остаётся свободным)."""
+    try:
+        target = validated_ssh_target(user, host)
+        safe_port = int(port)
+        if not (1 <= safe_port <= 65535):
+            raise ValueError("Некорректный порт SSH")
+    except ValueError as e:
+        return 255, "", str(e)
     tmp_dir = tempfile.mkdtemp(prefix="cf_ask_")
     ask_script = os.path.join(tmp_dir, "askpass.sh")
     try:
@@ -2068,14 +2194,14 @@ def _ssh_exec_password(
         env["DISPLAY"] = ":0"
         env["CLASS_FILTER_SSH_PW"] = password
 
-        cmd = _base_ssh_args(port, connect_timeout) + [
+        cmd = _base_ssh_args(safe_port, connect_timeout) + [
             "-o",
             "PreferredAuthentications=password,keyboard-interactive",
             "-o",
             "PubkeyAuthentication=no",
             "-o",
             "NumberOfPasswordPrompts=1",
-            f"{user}@{host}",
+            target,
             remote_cmd,
         ]
         res = subprocess.run(
@@ -2118,6 +2244,14 @@ def run_ssh_smart(
     3. Если IP недоступен по сети И известно имя ПК (hostname) — автоматически пробует <hostname>.local!
     Возвращает (returncode, stdout, stderr, used_host).
     """
+    try:
+        validated_ssh_user(user)
+        safe_port = int(port)
+        if not (1 <= safe_port <= 65535):
+            raise ValueError("Некорректный порт SSH")
+    except ValueError as e:
+        return 255, "", str(e), str(host)
+
     candidates = [host.strip()]
     h_clean = fallback_hostname.strip()
     if h_clean:
@@ -2134,25 +2268,25 @@ def run_ssh_smart(
         if key_files:
             tried_key = True
             rc, out, err = _ssh_exec_key(
-                target_host, user, port, remote_cmd, key_files[0], stdin_data, connect_timeout, cmd_timeout
+                target_host, user, safe_port, remote_cmd, key_files[0], stdin_data, connect_timeout, cmd_timeout
             )
             if rc != 255:
                 return rc, out, err, target_host
             last_rc, last_out, last_err = rc, out, err
             err_kind, _ = _classify_ssh_error(err)
-            if err_kind == "offline":
-                # Сеть/IP не отвечает — пробуем следующий адрес (например .local)
+            if err_kind in ("offline", "host_key_changed"):
+                # Сеть/IP не отвечает или ключ сменился — пробуем следующий адрес (например .local)
                 continue
 
         if password:
             rc, out, err = _ssh_exec_password(
-                target_host, user, port, remote_cmd, password, stdin_data, connect_timeout, cmd_timeout
+                target_host, user, safe_port, remote_cmd, password, stdin_data, connect_timeout, cmd_timeout
             )
             if rc != 255:
                 return rc, out, err, target_host
             last_rc, last_out, last_err = rc, out, err
             err_kind, _ = _classify_ssh_error(err)
-            if err_kind == "offline":
+            if err_kind in ("offline", "host_key_changed"):
                 continue
             return rc, out, err, target_host
 
@@ -2429,7 +2563,14 @@ def discover_hosts_in_network(
             if progress_cb:
                 progress_cb("Опрос найденных ПК по SSH", done_ssh, len(open_ips))
 
-    order = {"agent": 0, "ssh_ok": 1, "auth_error": 2, "ssh_error": 3, "offline": 4}
+    order = {
+        "agent": 0,
+        "ssh_ok": 1,
+        "auth_error": 2,
+        "ssh_error": 3,
+        "host_key_changed": 4,
+        "offline": 5,
+    }
     results.sort(
         key=lambda r: (
             order.get(r["status"], 9),
@@ -3695,6 +3836,11 @@ class ClassFilterApp(tk.Tk):
         self.btn_log = ttk.Button(bottom, text="Журнал", command=self.open_log_viewer)
         self.btn_log.pack(side="left", padx=(6, 0))
 
+        self.btn_known_hosts = ttk.Button(
+            bottom, text="Ключи ПК", command=self._open_known_hosts_dialog
+        )
+        self.btn_known_hosts.pack(side="left", padx=(6, 0))
+
         self.status_label = ttk.Label(
             bottom,
             text="Готово к работе",
@@ -4140,12 +4286,14 @@ class ClassFilterApp(tk.Tk):
         tree.tag_configure("online", foreground="#1e8449")
         tree.tag_configure("auth_error", foreground="#b9770e")
         tree.tag_configure("ssh_error", foreground="#b9770e")
+        tree.tag_configure("host_key_changed", foreground="#8e44ad")
         tree.tag_configure("offline", foreground="#c0392b")
 
         status_titles = {
             "online": "ОНЛАЙН",
             "auth_error": "ОШИБКА КЛЮЧА",
             "ssh_error": "ОШИБКА SSH",
+            "host_key_changed": "КЛЮЧ ПК ИЗМЕНИЛСЯ",
             "offline": "ОФЛАЙН",
         }
         for _, label, status, details, ms, _ in results:
@@ -4269,6 +4417,85 @@ class ClassFilterApp(tk.Tk):
                 "Ни один компьютер не выполнил команду.\nПримеры ошибок:\n" + "\n".join(failed[:6]),
                 parent=self,
             )
+
+    def _open_known_hosts_dialog(self):
+        win = tk.Toplevel(self)
+        win.title("Доверенные ключи ПК (защита от подмены)")
+        win.transient(self)
+        win.grab_set()
+
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(
+            frame,
+            text=(
+                "При первом подключении отпечаток ключа ПК сохраняется в\n"
+                f"{KNOWN_HOSTS_FILE}\n"
+                "Если ключ уже доверенного ПК изменится, подключение будет отклонено.\n"
+                "Сбрасывайте доверие только после проверки, что ПК переустановлен или это другой ПК."
+            ),
+            justify="left",
+            foreground="#444444",
+        ).pack(anchor="w", pady=(0, 8))
+
+        tbl_frame = ttk.Frame(frame)
+        tbl_frame.pack(fill="both", expand=True)
+
+        cols = ("host", "fingerprint")
+        tree = ttk.Treeview(tbl_frame, columns=cols, show="headings")
+        tree.heading("host", text="ПК / адрес")
+        tree.heading("fingerprint", text="Отпечаток ключа (SHA256)")
+        tree.column("host", width=200, anchor="w")
+        tree.column("fingerprint", width=360, anchor="w")
+        tree.pack(side="left", fill="both", expand=True)
+        sc = ttk.Scrollbar(tbl_frame, orient="vertical", command=tree.yview)
+        sc.pack(side="right", fill="y")
+        tree.config(yscrollcommand=sc.set)
+
+        def refresh():
+            for iid in tree.get_children():
+                tree.delete(iid)
+            for host, fps in list_known_hosts().items():
+                tree.insert("", tk.END, values=(host, ", ".join(fps)))
+
+        def forget_selected():
+            sel = tree.selection()
+            if not sel:
+                return
+            host = str(tree.item(sel[0], "values")[0])
+            if not messagebox.askyesno(
+                "Сбросить доверие", f"Забыть ключ для «{host}»?\n\n"
+                "При следующем подключении новый ключ будет принят заново.",
+                parent=win,
+            ):
+                return
+            forget_known_host(host)
+            refresh()
+            self.status_label.config(text=f"Ключ ПК забыт: {host}", foreground="#b9770e")
+
+        def forget_all():
+            if not list_known_hosts():
+                return
+            if not messagebox.askyesno(
+                "Сбросить все ключи",
+                "Забыть все доверенные ключи ПК?\n\n"
+                "После этого при первом подключении к каждому ПК ключ будет принят заново.",
+                parent=win,
+            ):
+                return
+            forget_known_host("*")
+            refresh()
+            self.status_label.config(text="Все доверенные ключи ПК сброшены", foreground="#b9770e")
+
+        btns = ttk.Frame(frame)
+        btns.pack(fill="x", pady=(8, 0))
+        ttk.Button(btns, text="Забыть выбранный", command=forget_selected).pack(side="left")
+        ttk.Button(btns, text="Забыть все", command=forget_all).pack(side="left", padx=(6, 0))
+        ttk.Button(btns, text="Закрыть", command=win.destroy).pack(side="right")
+
+        refresh()
+        fit_and_center_window(win, min_w=590, min_h=330)
 
     def open_log_viewer(self):
         win = tk.Toplevel(self)
@@ -4608,6 +4835,7 @@ class ClassFilterApp(tk.Tk):
         tree.tag_configure("ssh_ok", foreground="#1f618d")
         tree.tag_configure("auth_error", foreground="#b9770e")
         tree.tag_configure("ssh_error", foreground="#c0392b")
+        tree.tag_configure("host_key_changed", foreground="#8e44ad")
 
         tree.pack(side="left", fill="both", expand=True)
         sc = ttk.Scrollbar(tbl_frame, orient="vertical", command=tree.yview)
@@ -4918,8 +5146,17 @@ class ClassFilterApp(tk.Tk):
             except ValueError:
                 messagebox.showwarning("Ошибка", "Порт SSH должен быть числом 1–65535.", parent=win)
                 return False
+            ssh_user = user_var.get().strip() or AGENT_USER
+            if not SSH_USER_RE.fullmatch(ssh_user):
+                messagebox.showwarning(
+                    "Некорректный логин SSH",
+                    "Логин SSH может содержать только латинские буквы, цифры, '_', '.', '-' "
+                    "и не должен начинаться с '-'.",
+                    parent=win,
+                )
+                return False
             working_profiles[p_name] = {
-                "ssh_user": user_var.get().strip() or AGENT_USER,
+                "ssh_user": ssh_user,
                 "ssh_password": pass_var.get(),
                 "ssh_port": port,
                 "computers": get_current_table_computers(),
