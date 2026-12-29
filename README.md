@@ -2,7 +2,7 @@
 
 Единое приложение для контроля интернета в компьютерном классе на базе **МОС 12 (ROSA Linux)**.
 
-Версия **2.0.1** работает на **нативном OpenSSH** (без `paramiko`, `pynacl` и `pip`), поддерживает роли **«Учитель»** и **«Ученик»**, автоматически настраивает быстрый `sshd` (`UseDNS no`), скрытую учётную запись агента и автоподхват ПК по `<hostname>.local`.
+Версия **2.0.2** работает на **нативном OpenSSH** (без `paramiko`, `pynacl` и `pip`), поддерживает роли **«Учитель»** и **«Ученик»**, автоматически настраивает быстрый `sshd` (`UseDNS no`), скрытую учётную запись агента и автоподхват ПК по `<hostname>.local`.
 
 ## Возможности
 
@@ -48,31 +48,33 @@
 git clone https://github.com/W3rtok/class-filter.git
 cd class-filter
 chmod +x build-rpm.sh
-./build-rpm.sh --no-key --install
+./build-rpm.sh --install
 ```
 
 Флаги:
 
-- `--no-key` — универсальный пакет без вшитого ключа учителя.
+- по умолчанию собирается **универсальный пакет без вшитого ключа учителя**;
+- `--embed-key` — вшить публичный ключ из `teacher_key.pub` рядом со скриптом или `~/.config/class-filter/id_ed25519.pub`;
+- `<путь_к_teacher_key.pub>` — вшить конкретный ключ;
+- `--no-key` — оставить без ключа (флаг сохранён для совместимости);
 - `--install` — сразу установить собранный RPM.
-- `<путь_к_teacher_key.pub>` — вшить конкретный ключ.
 
 Если `dnf` ругается на неподписанный пакет:
 
 ```bash
-sudo dnf install --nogpgcheck ~/class-filter-2.0.1-1.noarch.rpm
+sudo dnf install --nogpgcheck ~/class-filter-2.0.2-1.noarch.rpm
 ```
 
 ### Вариант 2. Установить готовый RPM без сборки
 
 ```bash
-sudo dnf install ~/class-filter-2.0.1-1.noarch.rpm
+sudo dnf install ~/class-filter-2.0.2-1.noarch.rpm
 ```
 
 или:
 
 ```bash
-sudo rpm -Uvh ~/class-filter-2.0.1-1.noarch.rpm
+sudo rpm -Uvh ~/class-filter-2.0.2-1.noarch.rpm
 ```
 
 ### Вариант 3. Установка через графический менеджер пакетов МОС
@@ -108,7 +110,7 @@ python3 class_filter.py
 ### Вариант 6. Клонировать конкретную версию (тег)
 
 ```bash
-git clone --branch v2.0.1 https://github.com/W3rtok/class-filter.git
+git clone --branch v2.0.2 https://github.com/W3rtok/class-filter.git
 cd class-filter
 ```
 
@@ -161,7 +163,7 @@ ssh -o BatchMode=yes classfilter@<ip-ученика> \
 Ожидаемый вывод:
 
 ```json
-{"agent": "class-filter-student", "version": "2.0.1", "hostname": "mos-xxxx", "active_user": "student"}
+{"agent": "class-filter-student", "version": "2.0.2", "hostname": "mos-xxxx", "active_user": "student"}
 ```
 
 ## Настройка программы
@@ -185,22 +187,24 @@ ssh -o BatchMode=yes classfilter@<ip-ученика> \
 
 Просмотреть отпечатки и сбросить доверие для конкретного ПК можно кнопкой **«Ключи ПК»** в главном окне режима учителя. Сбрасывайте доверие только после того, как убедились, что это действительно новый/переустановленный ПК, а не другой компьютер в сети.
 
+Имя `<hostname>` и адрес `<hostname>.local` сохраняются в профиль **только после проверки**, что mDNS-имя отдаёт тот же отпечаток ключа, что и доверенный IP. При автопоиске пароль по умолчанию **не** отправляется найденным SSH-портам; для первичной привязки по паролю предусмотрен отдельный флажок с подтверждением.
+
 ## Сборка RPM
 
 ```bash
-./build-rpm.sh [--no-key] [--install] [путь_к_teacher_key.pub]
+./build-rpm.sh [--embed-key|--no-key] [--install] [путь_к_teacher_key.pub]
 ```
 
 Скрипт:
 
 - проверяет/доустанавливает `rpm-build`, `tkinter`, `openssh-clients`, `python3-pillow`;
 - ищет `class_filter.py` рядом с собой;
-- сверяет `APP_VERSION` с версией скрипта (`2.0.1`);
+- сверяет `APP_VERSION` с версией скрипта (`2.0.2`);
 - создаёт врапперы `/usr/bin/class-filter`, `/usr/sbin/class-filter-apply` и `/usr/sbin/class-filter-ssh-wrap`;
 - обновляет кэш иконок/меню KDE (`kbuildsycoca5`/`6`), кладёт ярлык на рабочий стол;
-- при удалении убирает блоки `class-filter-*` из `sshd_config`, `sudoers`, `authorized_keys`, `role.json`.
+- при полном удалении (`$1 -eq 0`) убирает блоки `class-filter-*` из `sshd_config`, `sudoers`, `authorized_keys`, `role.json`, обёртку и пользователя `classfilter`.
 
-Имя файла: `class-filter-2.0.1-1.noarch.rpm`.
+Имя файла: `class-filter-2.0.2-1.noarch.rpm`.
 
 ## Структура репозитория
 
@@ -247,8 +251,8 @@ sed -i 's/\r$//' build-rpm.sh
 kbuildsycoca5 --noincremental   # или kbuildsycoca6
 ```
 
-**После удаления пакета остаётся пользователь `classfilter`**  
-Это ожидаемо; удалить вручную:
+**После удаления пакета остаётся пользователь `classfilter` (при обновлении с прежних версий)**  
+При полном удалении пакет сам вызывает `userdel -r classfilter`. Если учётка осталась от старой версии:
 ```bash
 sudo userdel -r classfilter
 ```

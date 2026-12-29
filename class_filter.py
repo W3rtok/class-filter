@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Контроль интернета в классе v2.0.1 (единое приложение: Учитель + Ученик).
+"""Контроль интернета в классе v2.0.2 (единое приложение: Учитель + Ученик).
 
-Архитектура v2.0.1:
+Архитектура v2.0.2:
   - 100% нативный OpenSSH (/usr/bin/ssh) — ноль зависимостей от paramiko / pynacl / pip.
   - Автоматическое отключение UseDNS и GSSAPI на ПК учеников (подключение за < 0.5 сек).
   - Умная работа с динамическими IP (DHCP): автоподхват <hostname>.local при смене IP.
@@ -32,6 +32,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -47,7 +48,7 @@ from logging.handlers import RotatingFileHandler
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.0.2"
 UPDATE_CHECK_URL = "https://api.github.com/repos/W3rtok/class-filter/releases/latest"
 
 AGENT_USER = "classfilter"
@@ -948,6 +949,57 @@ def setup_logger() -> logging.Logger:
 LOG = setup_logger()
 
 
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Завершает всю группу процессов (su/sudo + дочерний root bash), а не только прямой ребёнок."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, AttributeError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        pass
+
+
+def _run_subprocess_group(
+    args: List[str],
+    *,
+    input_data: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    timeout: float = 45.0,
+) -> Tuple[int, str, str]:
+    """Запускает команду в новой сессии и при таймауте убивает всю её группу."""
+    proc = subprocess.Popen(
+        args,
+        stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(input=input_data, timeout=timeout)
+        return proc.returncode, out or "", err or ""
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        return 124, "", "Превышено время ожидания"
+
+
+def _ctty_launcher(args: List[str]) -> List[str]:
+    """Запускает команду с выделением controlling terminal без preexec_fn в потоках."""
+    code = (
+        "import os,fcntl,termios,sys;"
+        "os.setsid();"
+        "fcntl.ioctl(0, termios.TIOCSCTTY, 0);"
+        "os.execvp(sys.argv[1], sys.argv[1:])"
+    )
+    return [sys.executable, "-c", code] + args
+
+
 # =============================================================================
 # Менеджер прав суперпользователя (sudo / su через PTY)
 # Пароль хранится только в RAM и никогда не записывается на диск.
@@ -972,24 +1024,18 @@ class PrivilegeManager:
         env.pop("LANGUAGE", None)
         env.pop("SUDO_ASKPASS", None)
 
-        def _setup_ctty() -> None:
-            os.setsid()
-            try:
-                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-            except OSError:
-                pass
-
         proc = None
         chunks: List[bytes] = []
         sent_pw = False
         try:
+            # preexec_fn небезопасен при вызове из фонового потока — выделяем ctty
+            # через короткий Python-запускатель, который вызывает os.execvp.
             proc = subprocess.Popen(
-                cmd,
+                _ctty_launcher(cmd),
                 stdin=slave_fd,
                 stdout=slave_fd,
                 stderr=slave_fd,
                 env=env,
-                preexec_fn=_setup_ctty,
                 close_fds=True,
             )
             os.close(slave_fd)
@@ -1000,10 +1046,7 @@ class PrivilegeManager:
             while True:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
+                    _kill_process_tree(proc)
                     return 124, "Превышено время ожидания ответа su"
                 rlist, _, _ = select.select([master_fd], [], [], min(0.15, rem))
                 if rlist:
@@ -1037,7 +1080,7 @@ class PrivilegeManager:
             try:
                 rc = proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                _kill_process_tree(proc)
                 rc = proc.wait(timeout=2)
             raw_out = b"".join(chunks).decode("utf-8", errors="ignore")
             clean_lines = [
@@ -1059,11 +1102,7 @@ class PrivilegeManager:
             except OSError:
                 pass
             if proc is not None and proc.poll() is None:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2)
-                except Exception:
-                    pass
+                _kill_process_tree(proc)
 
     def verify_password(self, password: str) -> Tuple[bool, str]:
         if os.geteuid() == 0:
@@ -1084,19 +1123,16 @@ class PrivilegeManager:
             env.pop("LANGUAGE", None)
             env.pop("SUDO_ASKPASS", None)
             try:
-                res = subprocess.run(
+                res = _run_subprocess_group(
                     [sudo_bin, "-S", "-k", "-p", "__SUDO_PROMPT__:", "id", "-u"],
-                    input=password + "\n",
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
+                    input_data=password + "\n",
                     env=env,
                     timeout=8,
-                    check=False,
                 )
-                out_s = (res.stdout or "").strip()
-                err_s = (res.stderr or "").strip()
-                if res.returncode == 0 and out_s == "0":
+                res_code, out_s, err_s = res
+                out_s = out_s.strip()
+                err_s = err_s.strip()
+                if res_code == 0 and out_s == "0":
                     if "__SUDO_PROMPT__:" in err_s:
                         self.method = "sudo"
                         self._password = password
@@ -1144,16 +1180,9 @@ class PrivilegeManager:
 
         if self.method == "root":
             try:
-                res = subprocess.run(
-                    runner_args,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
-                )
-                out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
-                return res.returncode == 0, out or ("OK" if res.returncode == 0 else f"Код {res.returncode}")
+                rc, out, err = _run_subprocess_group(runner_args, timeout=timeout)
+                text_out = ((out or "") + "\n" + (err or "")).strip()
+                return rc == 0, text_out or ("OK" if rc == 0 else f"Код {rc}")
             except Exception as e:
                 return False, str(e)
 
@@ -1165,18 +1194,14 @@ class PrivilegeManager:
             env.pop("LANGUAGE", None)
             env.pop("SUDO_ASKPASS", None)
             try:
-                res = subprocess.run(
+                rc, out, err = _run_subprocess_group(
                     [sudo_bin, "-S", "-p", ""] + runner_args,
-                    input=self._password + "\n",
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
+                    input_data=self._password + "\n",
                     env=env,
                     timeout=timeout,
-                    check=False,
                 )
-                out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
-                return res.returncode == 0, out or ("OK" if res.returncode == 0 else f"Код {res.returncode}")
+                text_out = ((out or "") + "\n" + (err or "")).strip()
+                return rc == 0, text_out or ("OK" if rc == 0 else f"Код {rc}")
             except Exception as e:
                 return False, str(e)
 
@@ -1935,8 +1960,11 @@ def _normalize_profile(raw: object) -> dict:
                 if ip:
                     name = str(item.get("name", f"ПК-{idx}")).strip() or f"ПК-{idx}"
                     rec: Dict[str, str] = {"name": name, "ip": ip}
+                    fp = str(item.get("host_key_fp", "")).strip()
+                    if fp:
+                        rec["host_key_fp"] = fp
                     hname = str(item.get("hostname", "")).strip()
-                    if hname:
+                    if hname and fp:
                         rec["hostname"] = hname
                     comps.append(rec)
     elif "ips_text" in raw:
@@ -2130,6 +2158,74 @@ def forget_known_host(host: str) -> int:
         os.replace(tmp, KNOWN_HOSTS_FILE)
         LOG.info("Сброшено доверенных ключей SSH: %d (хост: %s)", removed, target)
     return removed
+
+
+def known_host_fingerprint(host: str, port: int = 22) -> str:
+    """Возвращает SHA256-отпечаток доверенного ключа хоста из known_hosts."""
+    _ensure_known_hosts_file()
+    keygen = shutil.which("ssh-keygen") or "/usr/bin/ssh-keygen"
+    targets = [host]
+    if int(port) != 22:
+        targets.insert(0, f"[{host}]:{int(port)}")
+    for target in targets:
+        try:
+            p = subprocess.run(
+                [keygen, "-F", target, "-f", KNOWN_HOSTS_FILE],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                env=_clean_ssh_env(),
+            )
+            if p.returncode == 0:
+                for line in p.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 3 and not parts[0].startswith("#"):
+                        fp = ssh_key_fingerprint(f"{parts[1]} {parts[2]}")
+                        if fp:
+                            return fp
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ""
+
+
+def verify_mdns_alias(hostname: str, port: int, expected_fp: str) -> bool:
+    """Проверяет, что <hostname>.local открывает тот же ключ хоста, что и IP.
+
+    Имя добавляется в known_hosts только при совпадении отпечатка с уже
+    доверенным ключом; в противном случае подмена mDNS не будет принята.
+    """
+    h = str(hostname or "").strip()
+    if not h or is_ip_address(h) or not expected_fp or not HOST_NAME_RE.fullmatch(h):
+        return False
+    mdns = h if h.endswith(".local") else f"{h}.local"
+    if not HOST_NAME_RE.fullmatch(mdns):
+        return False
+    scan = shutil.which("ssh-keyscan") or "/usr/bin/ssh-keyscan"
+    try:
+        p = subprocess.run(
+            [scan, "-T", "3", "-p", str(int(port)), "-t", "ed25519,rsa", mdns],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            env=_clean_ssh_env(),
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    for line in (p.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[0].startswith("#"):
+            continue
+        key_text = f"{parts[1]} {parts[2]}"
+        fp = ssh_key_fingerprint(key_text)
+        if fp and fp == expected_fp:
+            token = parts[0]
+            if known_host_fingerprint(token, int(port)) != fp:
+                _ensure_known_hosts_file()
+                with open(KNOWN_HOSTS_FILE, "a", encoding="utf-8") as f:
+                    f.write(f"{token} {key_text}\n")
+                os.chmod(KNOWN_HOSTS_FILE, 0o600)
+            return True
+    return False
 
 
 def _base_ssh_args(port: int, connect_timeout: int) -> List[str]:
@@ -2335,6 +2431,7 @@ def run_ssh_smart(
     connect_timeout: int = 5,
     cmd_timeout: int = 25,
     fallback_hostname: str = "",
+    expected_fp: str = "",
 ) -> Tuple[int, str, str, str]:
     """Умное выполнение SSH-команды:
     1. Всегда сначала пробует SSH-ключ учителя (даже если в поле пароля случайно остался текст!).
@@ -2355,7 +2452,9 @@ def run_ssh_smart(
     if h_clean:
         mdns_name = h_clean if h_clean.endswith(".local") else f"{h_clean}.local"
         if mdns_name.lower() != candidates[0].lower():
-            candidates.append(mdns_name)
+            # .local добавляем только если его ключ совпадает с сохранённым отпечатком ПК
+            if not expected_fp or known_host_fingerprint(mdns_name, safe_port) == expected_fp:
+                candidates.append(mdns_name)
 
     key_files = get_teacher_key_files()
     last_rc, last_out, last_err, last_host = 255, "", "Неизвестная ошибка", candidates[0]
@@ -2589,31 +2688,75 @@ def _parse_agent_json(stdout: str) -> Optional[dict]:
     return None
 
 
+def _verified_mdns_hostname(
+    remote_name: str, used_host: str, port: int
+) -> Tuple[str, bool, str]:
+    """Привязывает имя ПК к отпечатку доверенного хостового ключа.
+
+    Возвращает (имя_для_сохранения, mdns_проверено, отпечаток).
+    Имя принимается только если <hostname>.local отдаёт тот же ключ, что и
+    уже доверенный адрес подключения (защита от подмены mDNS/имени).
+    """
+    fp = known_host_fingerprint(used_host, port)
+    name = str(remote_name or "").strip()
+    if not fp or not name or not HOST_NAME_RE.fullmatch(name) or is_ip_address(name):
+        return "", False, fp
+    if verify_mdns_alias(name, port, fp):
+        return name, True, fp
+    LOG.warning(
+        "Имя хоста «%s» не принято: <hostname>.local не совпадает с доверенным ключом %s",
+        name,
+        fp,
+    )
+    return "", False, fp
+
+
 def probe_ssh_host(ip: str, user: str, password: str, port: int) -> Dict[str, str]:
     probe_cmd = f"if [ -x {AGENT_BINARY} ]; then {AGENT_BINARY} --status; else hostname; fi"
-    rc, out, err, _ = run_ssh_smart(
+    rc, out, err, used_host = run_ssh_smart(
         ip, user, password, port, probe_cmd, connect_timeout=4, cmd_timeout=10
     )
     if rc == 0:
         agent_info = _parse_agent_json(out)
         if agent_info:
-            host = str(agent_info.get("hostname") or "").strip() or ip
+            raw_host = str(agent_info.get("hostname") or "").strip()
+            host, mdns_ok, fp = _verified_mdns_hostname(raw_host, used_host, port)
             ver = str(agent_info.get("version") or "").strip()
             active = str(agent_info.get("active_user") or "").strip()
             details = f"Агент v{ver}" if ver else "Агент ученика"
             if active:
                 details += f" ({active})"
-            return {"ip": ip, "hostname": host, "status": "agent", "details": details}
+            return {
+                "ip": ip,
+                "hostname": host,
+                "display_name": raw_host or ip,
+                "mdns_ok": "1" if mdns_ok else "0",
+                "fingerprint": fp,
+                "status": "agent",
+                "details": details,
+            }
         first = next((ln.strip() for ln in out.splitlines() if ln.strip()), ip)
+        host, mdns_ok, fp = _verified_mdns_hostname(first, used_host, port)
         return {
             "ip": ip,
-            "hostname": first,
+            "hostname": host,
+            "display_name": first or ip,
+            "mdns_ok": "1" if mdns_ok else "0",
+            "fingerprint": fp,
             "status": "ssh_ok",
             "details": "SSH OK (режим ученика не активирован)",
         }
 
     err_kind, err_msg = _classify_ssh_error(err)
-    return {"ip": ip, "hostname": "", "status": err_kind, "details": err_msg}
+    return {
+        "ip": ip,
+        "hostname": "",
+        "display_name": "",
+        "mdns_ok": "0",
+        "fingerprint": "",
+        "status": err_kind,
+        "details": err_msg,
+    }
 
 
 def discover_hosts_in_network(
@@ -2622,9 +2765,12 @@ def discover_hosts_in_network(
     password: str,
     port: int,
     progress_cb: Optional[Callable[[str, int, int], None]] = None,
+    allow_password_spray: bool = False,
 ) -> List[Dict[str, str]]:
     open_ips: List[str] = []
     total_tcp = len(target_ips)
+    # По умолчанию пароль не рассылается по подсети — только по явному разрешению
+    probe_password = password if allow_password_spray else ""
 
     def check_tcp(ip_addr: str) -> Optional[str]:
         try:
@@ -2654,7 +2800,7 @@ def discover_hosts_in_network(
     ssh_workers = max(1, min(10, len(open_ips)))
     done_ssh = 0
     with ThreadPoolExecutor(max_workers=ssh_workers) as pool:
-        futures = [pool.submit(probe_ssh_host, ip, user, password, port) for ip in open_ips]
+        futures = [pool.submit(probe_ssh_host, ip, user, probe_password, port) for ip in open_ips]
         for fut in as_completed(futures):
             results.append(fut.result())
             done_ssh += 1
@@ -2697,6 +2843,7 @@ def deploy_key_to_host(
         connect_timeout=5,
         cmd_timeout=15,
         fallback_hostname=comp.get("hostname", ""),
+        expected_fp=comp.get("host_key_fp", ""),
     )
     if rc == 0:
         return label, True, "Ключ установлен"
@@ -2706,9 +2853,9 @@ def deploy_key_to_host(
 
 def check_host_connection(
     comp: Dict[str, str], user: str, password: str, port: int
-) -> Tuple[str, str, str, int, str]:
+) -> Tuple[str, str, str, int, str, str, bool]:
     """Проверяет связь одним прямым SSH-вызовом.
-    Возвращает (label, status, details, ms, discovered_hostname).
+    Возвращает (label, status, details, ms, verified_hostname, fingerprint, mdns_ok).
     """
     ip = comp["ip"]
     label = f"{comp['name']} ({ip})" if comp.get("name") else ip
@@ -2724,6 +2871,7 @@ def check_host_connection(
         connect_timeout=5,
         cmd_timeout=15,
         fallback_hostname=comp.get("hostname", ""),
+        expected_fp=comp.get("host_key_fp", ""),
     )
     ms = int((time.monotonic() - t0) * 1000)
 
@@ -2733,20 +2881,23 @@ def check_host_connection(
         if agent_info:
             ver = str(agent_info.get("version") or "").strip()
             active = str(agent_info.get("active_user") or "").strip()
-            hname = str(agent_info.get("hostname") or "").strip()
+            hname, mdns_ok, fp = _verified_mdns_hostname(
+                agent_info.get("hostname"), used_host, port
+            )
             details = f"Агент v{ver}" if ver else "Агент OK"
             if active:
                 details += f" ({active})"
-            return label, "online", details + via, ms, hname
-        hname = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
-        return label, "online", "SSH OK" + via, ms, hname
+            return label, "online", details + via, ms, hname, fp, mdns_ok
+        raw_name = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
+        hname, mdns_ok, fp = _verified_mdns_hostname(raw_name, used_host, port)
+        return label, "online", "SSH OK" + via, ms, hname, fp, mdns_ok
 
     if rc == 255:
         status_kind, err_msg = _classify_ssh_error(err)
-        return label, status_kind, err_msg, ms, ""
+        return label, status_kind, err_msg, ms, "", "", False
 
     clean_err = (err or out or f"Код ошибки {rc}").strip()
-    return label, "ssh_error", clean_err, ms, ""
+    return label, "ssh_error", clean_err, ms, "", "", False
 
 
 def push_to_host(
@@ -2790,6 +2941,7 @@ def push_to_host(
             connect_timeout=6,
             cmd_timeout=65,
             fallback_hostname=fallback_hn,
+            expected_fp=comp.get("host_key_fp", ""),
         )
         if rc == 0:
             return label, True, "OK"
@@ -4288,7 +4440,7 @@ class ClassFilterApp(tk.Tk):
         workers = max(1, min(10, len(computers)))
 
         def worker(emit_progress):
-            results: List[Tuple[int, str, str, str, int, str]] = []
+            results: List[Tuple[int, str, str, str, int, str, str, bool]] = []
             done = 0
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 fut_map = {
@@ -4297,8 +4449,8 @@ class ClassFilterApp(tk.Tk):
                 }
                 for fut in as_completed(fut_map):
                     idx = fut_map[fut]
-                    label, status, details, ms, hname = fut.result()
-                    results.append((idx, label, status, details, ms, hname))
+                    label, status, details, ms, hname, fp, mdns_ok = fut.result()
+                    results.append((idx, label, status, details, ms, hname, fp, mdns_ok))
                     done += 1
                     emit_progress(done, len(computers))
             results.sort(key=lambda x: x[0])
@@ -4318,24 +4470,30 @@ class ClassFilterApp(tk.Tk):
         )
 
     def _on_check_done(
-        self, prof_name: str, results: List[Tuple[int, str, str, str, int, str]]
+        self,
+        prof_name: str,
+        results: List[Tuple[int, str, str, str, int, str, str, bool]],
     ):
         if self.current_role != "teacher":
             self.is_busy = False
             return
         self._set_controls_state(True)
 
-        # Сохраняем автоматически узнанные hostname для автоподхвата .local при будущей смене DHCP IP
+        # Сохраняем только проверенные hostname (их .local совпадает с доверенным ключом ПК)
         prof = self.cfg["profiles"].get(prof_name)
         if prof:
             comps = prof.get("computers", [])
-            updated_hn = False
-            for idx, _, status, _, _, hname in results:
-                if status == "online" and hname and idx < len(comps):
-                    if comps[idx].get("hostname") != hname:
-                        comps[idx]["hostname"] = hname
-                        updated_hn = True
-            if updated_hn:
+            updated = False
+            for idx, _, status, _, _, hname, fp, mdns_ok in results:
+                if status == "online" and idx < len(comps):
+                    if fp and comps[idx].get("host_key_fp") != fp:
+                        comps[idx]["host_key_fp"] = fp
+                        updated = True
+                    wanted = hname if mdns_ok else ""
+                    if comps[idx].get("hostname") != wanted:
+                        comps[idx]["hostname"] = wanted
+                        updated = True
+            if updated:
                 save_config(self.cfg)
 
         total = len(results)
@@ -4349,7 +4507,7 @@ class ClassFilterApp(tk.Tk):
             text=f"Связь ({prof_name}): онлайн {online} из {total}", foreground=color
         )
         LOG.info("Проверка связи '%s': онлайн=%d, ошибки SSH=%d, офлайн=%d", prof_name, online, auth_err, offline)
-        for _, label, status, details, ms, _ in results:
+        for _, label, status, details, ms, _, _ in results:
             if status != "online":
                 LOG.warning("Связь [%s] %s: %s (%d мс)", status, label, details, ms)
 
@@ -4393,7 +4551,7 @@ class ClassFilterApp(tk.Tk):
             "host_key_changed": "КЛЮЧ ПК ИЗМЕНИЛСЯ",
             "offline": "ОФЛАЙН",
         }
-        for _, label, status, details, ms, _ in results:
+        for _, label, status, details, ms, _, _ in results:
             tree.insert(
                 "",
                 tk.END,
@@ -4898,8 +5056,15 @@ class ClassFilterApp(tk.Tk):
         prefer_mdns_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             frame,
-            text="Сохранять адрес как <имя>.local (если резолвится — не боится смены IP по DHCP)",
+            text="Сохранять адрес как <имя>.local (только если ключ ПК совпадает с доверенным)",
             variable=prefer_mdns_var,
+        ).pack(anchor="w", pady=(0, 3))
+
+        spray_password_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            frame,
+            text="Пробовать пароль на всех найденных SSH-портах (не рекомендуется; только для первичной привязки)",
+            variable=spray_password_var,
         ).pack(anchor="w", pady=(0, 6))
 
         prog = ttk.Progressbar(frame, mode="determinate", maximum=100, value=0)
@@ -4983,7 +5148,15 @@ class ClassFilterApp(tk.Tk):
             scan_status.config(text=f"Сканирование {len(target_ips)} адресов...", foreground="#444444")
 
             scan_user = AGENT_USER if use_agent_var.get() else default_user
-            scan_pass = "" if use_agent_var.get() else default_password
+            spray = bool(spray_password_var.get() and default_password)
+            if spray and not messagebox.askyesno(
+                "Проверка паролем по всей подсети",
+                "Пароль будет предложен КАЖДОМУ найденному SSH-порту в диапазоне.\n"
+                "Продолжить только если вы уверены, что в подсети нет чужих устройств?",
+                parent=dlg,
+            ):
+                return
+            scan_pass = default_password if spray else ""
 
             def on_prog(stage: str, done: int, total: int) -> None:
                 prog["maximum"] = max(1, total)
@@ -4997,6 +5170,7 @@ class ClassFilterApp(tk.Tk):
                     scan_pass,
                     default_port,
                     progress_cb=lambda stg, d, t: emit_progress(stg, d, t),
+                    allow_password_spray=bool(spray_password_var.get()),
                 )
 
             def on_done(found_obj: object) -> None:
@@ -5008,7 +5182,7 @@ class ClassFilterApp(tk.Tk):
                 agents_cnt = 0
                 for idx, rec in enumerate(found, start=1):
                     st = rec["status"]
-                    hn = rec["hostname"]
+                    hn = rec.get("hostname", "")
                     mdns_cand = f"{hn}.local" if hn and not is_ip_address(hn) else ""
                     is_new = (rec["ip"] not in existing_ips) and (mdns_cand not in existing_ips)
                     auto_pick = is_new and (
@@ -5016,7 +5190,7 @@ class ClassFilterApp(tk.Tk):
                     )
                     if st == "agent":
                         agents_cnt += 1
-                    display_name = hn or f"ПК-{idx}"
+                    display_name = rec.get("display_name") or hn or f"ПК-{idx}"
                     details = rec["details"] + ("" if is_new else " [уже в списке]")
                     iid = tree.insert(
                         "",
@@ -5063,17 +5237,18 @@ class ClassFilterApp(tk.Tk):
                 if meta.get("status") == "agent":
                     has_agents = True
                 hname = meta.get("hostname", "").strip()
+                mdns_ok = meta.get("mdns_ok") == "1"
+                fp = meta.get("fingerprint", "").strip()
                 addr = str(vals[2]).strip()
-                if use_mdns and hname and not is_ip_address(hname):
+                if use_mdns and mdns_ok and hname and not is_ip_address(hname):
                     cand = f"{hname}.local" if not hname.endswith(".local") else hname
-                    try:
-                        socket.getaddrinfo(cand, default_port, socket.AF_INET)
-                        addr = cand
-                    except OSError:
-                        pass
+                    # Имя привязано к отпечатку ключа при сканировании
+                    addr = cand
                 rec: Dict[str, str] = {"name": str(vals[1]).strip(), "ip": addr}
-                if hname:
+                if mdns_ok and hname:
                     rec["hostname"] = hname
+                if fp:
+                    rec["host_key_fp"] = fp
                 selected.append(rec)
 
             if not selected:
