@@ -1707,16 +1707,28 @@ def detect_local_subnets() -> Tuple[List[str], Set[str]]:
 
 
 def parse_version(ver: str) -> Tuple[int, ...]:
-    nums = re.findall(r"\d+", ver or "")
+    clean = (ver or "").strip().lstrip("vV").split("-", 1)[0].split("+", 1)[0]
+    nums = re.findall(r"\d+", clean)
     return tuple(int(n) for n in nums) if nums else (0,)
 
 
 def check_latest_version(url: str) -> Optional[Tuple[str, str]]:
+    """Проверяет последний GitHub Release; возвращает (версия, ссылка), только если вышла новая."""
     if not url:
         return None
-    req = urllib.request.Request(url, headers={"User-Agent": f"class-filter/{APP_VERSION}"})
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"class-filter/{APP_VERSION}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
     with urllib.request.urlopen(req, timeout=5) as resp:
         data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        return None
+    if data.get("draft") or data.get("prerelease"):
+        return None
     tag = str(data.get("tag_name") or data.get("version") or "").strip()
     html_url = str(data.get("html_url") or url).strip()
     if tag and parse_version(tag) > parse_version(APP_VERSION):
